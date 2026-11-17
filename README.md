@@ -8,7 +8,12 @@ with remediation guidance.
 
 - **Frontend:** Next.js 14 (App Router), Tailwind CSS, Lucide icons
 - **Backend:** Python 3.11, FastAPI
-- **Engine:** Semgrep CLI (`p/owasp-top-ten`)
+- **Engine:** Semgrep CLI (`p/owasp-top-ten`) for source patterns, plus OSV
+  for vulnerable dependencies
+
+Dependencies are pinned exactly (`backend/requirements.txt`,
+`frontend/package-lock.json`) so two runs of the same scan use the same engine
+and the same rules.
 
 ## Run with Docker (recommended)
 
@@ -45,16 +50,16 @@ npm run dev
 
 ```bash
 cd backend
-pip install fastapi python-multipart semgrep
-pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt   # pulls in requirements.txt too
 pytest
 ```
 
 `backend/tests/` covers the autofix rules, upload validation and the zip-bomb
-guards, the history store and baseline diffing, SARIF and patch rendering, and
-the fixture round-trip. The fixture tests shell out to the `semgrep` CLI and
-skip with an explicit reason when it is not installed; inside the backend
-container they all run.
+guards, the history store and baseline diffing, SARIF and patch rendering, the
+OWASP classifier, the request guards, the pull-request gate, dependency
+scanning, and the fixture round-trip. The fixture tests shell out to the
+`semgrep` CLI and skip with an explicit reason when it is not installed;
+`requirements.txt` pins it, so a plain install runs everything.
 
 ## What you can upload
 
@@ -229,3 +234,83 @@ Notes and limits:
 - Each scan extracts into a unique `/tmp/scans/scan-<uuid>` directory.
 - A `finally` block deletes the entire temp directory on success or failure.
 - Backend container runs as a non-root user (`appuser`).
+
+## Access control and load protection
+
+`POST /api/scan` spawns a Semgrep subprocess that can run for ten minutes over
+500 MB of extracted source, so the API is guarded. All settings are optional
+environment variables; the defaults suit local docker-compose.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SAST_API_KEY` | unset | When set, every `/api/*` request must send `X-API-Key`. Unset leaves the API open. |
+| `SAST_RATE_LIMIT` | `30` | Requests per client per window. `0` disables limiting. |
+| `SAST_RATE_WINDOW` | `60` | Window length in seconds. |
+| `SAST_MAX_CONCURRENT_SCANS` | `2` | Simultaneous scans. Extra requests queue, then get `503`. |
+| `SAST_SCAN_QUEUE_TIMEOUT` | `30` | Seconds a request waits for a free scan slot. |
+
+`GET /api/health` is exempt from both auth and rate limiting, and reports the
+current admission state so a saturated box is visible:
+
+```json
+{ "status": "ok", "scans": { "slots": 2, "active": 1, "waiting": 0 } }
+```
+
+Rate limiting is in-process, which is correct for the single-container
+deployment this ships as. If you run several replicas, move the limiter to a
+shared store.
+
+## Dependency scanning (OWASP A06)
+
+Semgrep pattern-matches source, so it cannot see that a pinned `lodash` version
+has five published advisories. Every scan therefore also parses the tree's
+lockfiles and queries the [OSV](https://osv.dev) database, filling the A06
+category that would otherwise be empty.
+
+Supported lockfiles: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
+`poetry.lock`, `Pipfile.lock`, `requirements.txt` (exact `==` pins only),
+`go.mod`. Only resolved versions are queried — a range like `fastapi>=0.100` is
+not a version, and guessing from it is how dependency scanners earn their
+reputation for noise.
+
+Findings land in the A06 group with the same shape as any other finding, so the
+dashboard renders them without changes. The payload gains a `dependency_scan`
+block:
+
+```json
+"dependency_scan": {
+  "packages_checked": 128,
+  "lockfiles": ["package-lock.json", "requirements.txt"],
+  "vulnerable_packages": 1,
+  "warning": null
+}
+```
+
+If OSV is unreachable the scan still succeeds: `warning` explains why and the
+Semgrep findings are returned unchanged. A scanner that dies when a third party
+is down is worse than one that degrades.
+
+## Failing CI only on new findings
+
+`backend/pr_gate.py` turns a scan payload into an exit code, using the same
+baseline the dashboard shows. Pre-existing debt never blocks a pull request.
+
+```bash
+python backend/pr_gate.py scan.json --fail-on critical,high \
+  --markdown sast-report.md --json sast-gate.json
+```
+
+Exit codes: `0` pass, `1` new findings at or above the threshold, `2` the
+report could not be read. `--fail-on` takes a comma-separated severity list and
+can be ratcheted down as debt is paid off.
+
+`.github/workflows/sast.yml` wires this into a real pull-request check: it
+scans the checkout, uploads SARIF to GitHub code scanning, comments the report
+on the PR, and fails the job only on new blocking findings. The scan history
+database is persisted with `actions/cache`, which is what makes "new"
+meaningful — without it every run is a first scan. The first run on a
+repository always passes, because it establishes the baseline.
+
+`backend/ci_scan.py` is the CI entry point (pack the checkout, scan it, write
+`scan.json` and `scan.sarif`); it is a module rather than an inline script so it
+can be tested and debugged like the rest of the code.

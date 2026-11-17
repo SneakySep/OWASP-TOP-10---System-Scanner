@@ -5,10 +5,12 @@ export const metadata: Metadata = {
   title: "Scan report — SAST Scanner",
 };
 
-export default function ScanReportPage({
+export default async function ScanReportPage({
   params,
 }: {
-  params: { id: string };
+  // Next 15 made route params a Promise; awaiting them is required.
+  params: Promise<{ id: string }>;
 }) {
-  return <ScanView scanId={params.id} />;
+  const { id } = await params;
+  return <ScanView scanId={id} />;
 }

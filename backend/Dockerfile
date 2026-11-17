@@ -11,11 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir \
-    fastapi \
-    uvicorn[standard] \
-    python-multipart \
-    semgrep
+RUN pip install --no-cache-dir --upgrade pip
 
 # Non-root user with write access to the scan directory, the history volume
 # and the semgrep cache mount point (they must exist with correct ownership in
@@ -26,7 +22,12 @@ RUN useradd --create-home --shell /bin/bash appuser \
     && chown -R appuser:appuser /tmp/scans /data /home/appuser
 
 WORKDIR /app
-COPY --chown=appuser:appuser main.py remediation.py autofix.py store.py reports.py ./
+# requirements.txt first so the dependency layer caches independently of
+# source edits. Pinned exactly -- see the file for why.
+COPY --chown=appuser:appuser requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY --chown=appuser:appuser main.py remediation.py autofix.py store.py reports.py guards.py sca.py ./
 
 USER appuser
 

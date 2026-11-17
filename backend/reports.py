@@ -8,6 +8,7 @@ to the user's own checkout instead of replacing it.
 from __future__ import annotations
 
 import difflib
+import hashlib
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -27,6 +28,22 @@ def _flatten(payload: dict) -> list[dict]:
         for group in payload.get("groups", [])
         for finding in group.get("findings", [])
     ]
+
+
+def _fingerprint(finding: dict) -> str:
+    """Stable identity for a SARIF result, independent of line number.
+
+    GitHub code scanning uses ``partialFingerprints`` to decide whether a
+    result is the same one it saw last run. Anything derived from the line
+    number makes every finding look new the moment code above it shifts, so
+    this hashes rule + file + whitespace-normalised snippet -- the same
+    identity ``store.finding_key`` uses for baselines.
+    """
+    snippet = " ".join((finding.get("code_snippet") or "").split())
+    material = "\x00".join(
+        [finding.get("rule_id") or "", finding.get("file") or "", snippet]
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
 
 
 def to_sarif(payload: dict) -> dict:
@@ -74,7 +91,7 @@ def to_sarif(payload: dict) -> dict:
                 ],
                 # Stable across runs, so GitHub can track a result over time.
                 "partialFingerprints": {
-                    "primaryLocationLineHash": str(finding.get("id") or "")
+                    "primaryLocationLineHash": _fingerprint(finding)
                 },
                 "properties": {
                     "severity": finding.get("severity"),

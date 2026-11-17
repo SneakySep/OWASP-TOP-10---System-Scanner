@@ -4,8 +4,10 @@
 FROM node:18-alpine AS builder
 
 WORKDIR /app
-COPY package.json package-lock.json* ./
-RUN npm install
+# The lockfile is committed, so `npm ci` installs the exact audited tree and
+# fails if package.json and the lockfile have drifted apart.
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
 COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
 # NEXT_PUBLIC_* variables are inlined into the client bundle at build time,

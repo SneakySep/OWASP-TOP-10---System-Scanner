@@ -44,3 +44,10 @@ scan-result.json
 
 # Local scan-history database, if SCAN_DB is pointed inside the repo
 *.db
+
+# CI scan artifacts (see .github/workflows/sast.yml)
+.sast-cache/
+scan.json
+scan.sarif
+sast-report.md
+sast-gate.json

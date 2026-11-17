@@ -1,0 +1,14 @@
+# Runtime dependencies, pinned exactly.
+#
+# This is a security tool: an unpinned dependency tree means two runs of the
+# same scan can use different Semgrep rules and produce different findings,
+# and it means the image cannot be audited. Bump these deliberately.
+#
+# Versions verified against PyPI on 2026-11-17.
+fastapi==0.162.2
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
+
+# The scanning engine. Pinned so a ruleset update cannot silently change
+# results between two scans of the same target.
+semgrep==1.185.0

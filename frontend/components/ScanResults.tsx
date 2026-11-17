@@ -85,6 +85,17 @@ export type ScanPayload = {
   errors: unknown[];
   /** Present when an earlier scan of the same target is on record. */
   baseline?: Baseline | null;
+  /**
+   * Result of the lockfile dependency scan (OWASP A06). `warning` is set when
+   * no lockfile was found or OSV could not be reached — the rest of the scan
+   * still succeeds in that case.
+   */
+  dependency_scan?: {
+    packages_checked: number;
+    lockfiles: string[];
+    vulnerable_packages?: number;
+    warning: string | null;
+  } | null;
 };
 
 // Traffic-light severity system — solid badges on milk white, tinted on dark.

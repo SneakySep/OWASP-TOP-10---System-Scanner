@@ -27,7 +27,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 import store
+import sca
 from autofix import apply_edits, compute_suggested_fix
+from guards import client_id, rate_limiter, require_api_key, scan_gate
 from remediation import REMEDIATION_NOTES, get_remediation
 from reports import to_sarif, to_unified_diff
 
@@ -47,6 +49,30 @@ app.add_middleware(
     expose_headers=["X-Fixes-Applied", "X-Fixes-Unfixed", "Content-Disposition"],
 )
 
+
+@app.middleware("http")
+async def guard_requests(request, call_next):
+    """Apply API-key auth and per-client rate limiting to every /api route.
+
+    Health checks are exempt so a container orchestrator's probe is never
+    rate limited or locked out by a missing key.
+
+    The guards raise ``HTTPException``; it is converted to a response here
+    because an exception raised in middleware sits outside FastAPI's exception
+    handlers and would otherwise surface as a 500.
+    """
+    if request.url.path.startswith("/api") and request.url.path != "/api/health":
+        try:
+            require_api_key(request)
+            rate_limiter.check(client_id(request))
+        except HTTPException as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+                headers=exc.headers,
+            )
+    return await call_next(request)
+
 SCAN_DIR = Path(os.environ.get("SCAN_DIR", "/tmp/scans"))
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB, compressed
 MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB once extracted
@@ -57,6 +83,12 @@ MAX_COMPRESSION_RATIO = 200
 ALLOWED_EXTENSIONS = {".zip"}
 ALLOWED_SCAN_FORMATS = {"json", "sarif"}
 ALLOWED_FIX_FORMATS = {"zip", "patch"}
+
+# Report file written into the fixed archive. It is our own output, not the
+# user's source, so it must never be scanned, counted in the target
+# fingerprint, or re-shipped inside the next fixed archive -- otherwise
+# "verify fixed code" re-uploads it and the target looks like a new project.
+FIX_REPORT_NAME = "_FIX_REPORT.json"
 
 # Semgrep configs a client may ask for. Must stay in sync with
 # frontend/lib/api.ts — never pass an arbitrary string to `--config`.
@@ -73,27 +105,112 @@ SEVERITY_MAP = {
     "INFO": "Medium",
 }
 
-# Rough keyword mapping from a rule id/message to an OWASP Top 10 category.
-CATEGORY_RULES: list[tuple[str, re.Pattern]] = [
-    ("A03:2021-Injection", re.compile(r"inject|sql|command|sqli|xss|script|eval|deserial|format.string|template", re.I)),
-    ("A01:2021-Broken Access Control", re.compile(r"access.control|idor|authorization|permission|path.traversal|open.redirect", re.I)),
-    ("A02:2021-Cryptographic Failures", re.compile(r"crypto|hash|md5|sha1|password|secret|tls|ssl|random", re.I)),
-    ("A07:2021-Identification and Authentication Failures", re.compile(r"auth|session|jwt|token|login|cookie", re.I)),
-    ("A05:2021-Security Misconfiguration", re.compile(r"config|debug|cors|header|flask|django.setting|exposure", re.I)),
-    ("A08:2021-Software and Data Integrity Failures", re.compile(r"deserial|pickle|yaml.load|integrity|sign", re.I)),
-    ("A09:2021-Security Logging and Monitoring Failures", re.compile(r"log|monitor|audit", re.I)),
-    ("A10:2021-Server-Side Request Forgery (SSRF)", re.compile(r"ssrf|request|url.fetch|urllib", re.I)),
-    ("A04:2021-Insecure Design", re.compile(r"design|race|rate.limit", re.I)),
-    ("A06:2021-Vulnerable and Outdated Components", re.compile(r"outdated|cve|dependency", re.I)),
+# Tokens that appear in Semgrep rule-id namespaces and carry no category
+# signal. Nearly every rule id contains `.security.` and many contain
+# `.audit.`, so matching those as keywords made almost every finding look
+# like A09 (log|monitor|audit) or A03 before its real category was reached.
+# Deliberately excludes any token a category pattern below relies on.
+NAMESPACE_NOISE = frozenset({
+    "python", "javascript", "typescript", "java", "golang", "ruby", "php",
+    "csharp", "rust", "kotlin", "scala", "swift", "dockerfile", "terraform",
+    "generic", "regex", "lang", "security", "audit", "rules", "rule", "oss",
+    "community", "p", "sast", "semgrep", "detected", "detect", "avoid", "use",
+    "using", "insecure", "unsafe", "dangerous", "bad", "direct", "raw",
+    "missing", "improper", "insufficient", "check", "scan", "finding", "test",
+    "express", "flask", "django", "sqlalchemy", "node", "jquery", "react",
+    "angular", "spring", "rails", "laravel", "fastapi", "nextjs", "enabled",
+    "algorithm", "param", "run", "app", "true", "false", "utils", "util",
+})
+
+# (category, token sequences). A sequence matches when its tokens appear
+# contiguously in the tokenised rule id. Order matters: the specific,
+# unambiguous families come first so a broad pattern like A03 cannot claim
+# them. A03 is last because "sql"/"script"/"template" appear in the ids of
+# rules that belong to other categories.
+CATEGORY_RULES: list[tuple[str, tuple[tuple[str, ...], ...]]] = [
+    ("A08:2021-Software and Data Integrity Failures", (
+        ("pickle",), ("deserial",), ("deserialization",), ("yaml", "load"),
+        ("integrity",), ("unsigned",), ("marshal",),
+    )),
+    ("A10:2021-Server-Side Request Forgery (SSRF)", (
+        ("ssrf",), ("url", "fetch"), ("urllib",), ("request", "forgery"),
+    )),
+    ("A01:2021-Broken Access Control", (
+        ("access", "control"), ("idor",), ("authorization",),
+        ("authorisation",), ("permission",), ("path", "traversal"),
+        ("open", "redirect"), ("redirect",), ("privilege",), ("csrf",),
+        ("traversal",),
+    )),
+    ("A06:2021-Vulnerable and Outdated Components", (
+        ("outdated",), ("cve",), ("dependency",), ("dependencies",),
+        ("lockfile",), ("unpinned",),
+    )),
+    ("A02:2021-Cryptographic Failures", (
+        ("crypto",), ("cryptographic",), ("hash",), ("md5",), ("sha1",),
+        ("password",), ("secret",), ("tls",), ("ssl",), ("cipher",),
+        ("encrypt",), ("encryption",), ("random",), ("entropy",), ("key",),
+        ("transport",), ("hardcode",), ("hardcoded",),
+    )),
+    ("A07:2021-Identification and Authentication Failures", (
+        ("auth",), ("authentication",), ("session",), ("jwt",), ("token",),
+        ("login",), ("cookie",), ("credential",), ("mfa",), ("otp",),
+    )),
+    ("A04:2021-Insecure Design", (
+        ("design",), ("race",), ("rate", "limit"), ("throttl",),
+    )),
+    ("A09:2021-Security Logging and Monitoring Failures", (
+        ("logging",), ("log",), ("monitor",),
+    )),
+    ("A05:2021-Security Misconfiguration", (
+        ("config",), ("configuration",), ("debug",), ("cors",), ("header",),
+        ("misconfig",), ("exposure",), ("permissive",), ("host",),
+    )),
+    ("A03:2021-Injection", (
+        ("inject",), ("injection",), ("sql",), ("sqli",), ("xss",),
+        ("script",), ("eval",), ("command",), ("format", "string"),
+        ("template",), ("shell",), ("ldap",), ("xpath",), ("nosql",),
+        ("mark", "safe"), ("response", "write"), ("system",), ("exec",),
+        ("popen",), ("spawn",), ("code", "execution"),
+    )),
 ]
+
+_TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+def _tokens(text: str) -> list[str]:
+    """Lowercase alphanumeric tokens, e.g. 'avoid-yaml-load' -> [yaml, load]."""
+    return [t for t in _TOKEN_SPLIT.split(text.lower()) if t]
+
+
+def _rule_tokens(rule_id: str) -> list[str]:
+    """Rule-id tokens with the namespace noise removed."""
+    return [t for t in _tokens(rule_id) if t not in NAMESPACE_NOISE]
+
+
+def _matches(tokens: list[str], sequences: tuple[tuple[str, ...], ...]) -> bool:
+    """True when any token sequence appears contiguously in `tokens`."""
+    for seq in sequences:
+        width = len(seq)
+        for i in range(len(tokens) - width + 1):
+            if tuple(tokens[i : i + width]) == seq:
+                return True
+    return False
 
 
 def classify_owasp(rule_id: str, message: str) -> str:
-    """Best-effort mapping of a Semgrep finding to an OWASP Top 10 category."""
-    haystack = f"{rule_id} {message}"
-    for category, pattern in CATEGORY_RULES:
-        if pattern.search(haystack):
-            return category
+    """Map a Semgrep finding to an OWASP Top 10 category.
+
+    Matches the rule id's meaningful tokens first, then falls back to the
+    message. Token matching (rather than a substring haystack) is what keeps
+    the ``.security.`` / ``.audit.`` namespace segments in every rule id from
+    deciding the category.
+    """
+    for tokens in (_rule_tokens(rule_id), _tokens(message)):
+        if not tokens:
+            continue
+        for category, sequences in CATEGORY_RULES:
+            if _matches(tokens, sequences):
+                return category
     return "A05:2021-Security Misconfiguration"
 
 
@@ -330,10 +447,17 @@ def enrich(raw: dict, file_lines: dict[str, list[str]] | None = None) -> dict:
 
 
 def collect_file_lines(root: Path) -> dict[str, list[str]]:
-    """Read the extracted tree into {relative_posix_path: [lines]} for autofix."""
+    """Read the extracted tree into {relative_posix_path: [lines]} for autofix.
+
+    Our own ``_FIX_REPORT.json`` is skipped: it is generated output, and
+    including it would feed a re-scanned fixed archive a file that was never
+    part of the user's project.
+    """
     out: dict[str, list[str]] = {}
     for path in sorted(root.rglob("*")):
         if not path.is_file():
+            continue
+        if path.name == FIX_REPORT_NAME:
             continue
         try:
             if path.stat().st_size > 1_000_000:
@@ -356,9 +480,30 @@ def scan_extracted(
     avoid a second pass over every file.
     """
     raw = run_semgrep(extract_dir, ruleset)
-    return enrich(
+    payload = enrich(
         raw, file_lines if file_lines is not None else collect_file_lines(extract_dir)
     )
+    return merge_dependency_findings(payload, extract_dir)
+
+
+def merge_dependency_findings(payload: dict, extract_dir: Path) -> dict:
+    """Add vulnerable-dependency findings (OWASP A06) to a payload.
+
+    Semgrep only pattern-matches source, so A06 was empty by construction.
+    The dependency scan fills it from the tree's lockfiles. A network failure
+    is recorded as a warning rather than failing the scan -- a partial report
+    beats no report.
+    """
+    try:
+        findings, meta = sca.scan_dependencies(extract_dir)
+    except Exception as exc:  # noqa: BLE001 - never let SCA break a scan
+        payload.setdefault("errors", []).append(
+            {"type": "dependency-scan", "message": str(exc)}
+        )
+        return payload
+
+    payload["dependency_scan"] = meta
+    return sca.merge_into_payload(payload, findings)
 
 
 def remediation_title(category: str) -> str:
@@ -367,7 +512,13 @@ def remediation_title(category: str) -> str:
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "ok"}
+    """Liveness plus the current scan-admission state.
+
+    Exempt from auth and rate limiting so a container healthcheck keeps
+    answering while the box is saturated -- that is exactly when an operator
+    needs to see ``active`` and ``waiting``.
+    """
+    return {"status": "ok", "scans": scan_gate.stats()}
 
 
 @app.get("/api/remediation")
@@ -409,6 +560,15 @@ def scan(
     validate_zip(file.filename or "", data)
     target_label = (label or file.filename or "upload.zip").strip()[:200]
 
+    # Admission control: the Semgrep subprocess is the expensive part, so only
+    # a bounded number may run at once. Excess requests queue briefly, then
+    # get a 503 rather than dragging the whole box down.
+    with scan_gate:
+        return _run_scan(data, ruleset, target_label, output_format)
+
+
+def _run_scan(data: bytes, ruleset: str, target_label: str, output_format: str) -> Response:
+    """The scan body, run inside the admission gate."""
     # Unique temp directory per scan; never reuse, never predictable.
     scan_dir = SCAN_DIR / f"scan-{uuid.uuid4().hex}"
     scan_dir.mkdir(parents=True, exist_ok=True)
@@ -473,6 +633,14 @@ def fix(
     data = file.file.read()
     validate_zip(file.filename or "", data)
 
+    # Same admission control as /api/scan: /api/fix runs a full Semgrep scan
+    # before it can apply anything.
+    with scan_gate:
+        return _run_fix(data, ruleset, fix_format)
+
+
+def _run_fix(data: bytes, ruleset: str, fix_format: str) -> Response:
+    """The fix body, run inside the admission gate."""
     scan_dir = SCAN_DIR / f"fix-{uuid.uuid4().hex}"
     scan_dir.mkdir(parents=True, exist_ok=True)
 
@@ -590,15 +758,22 @@ def fix(
             "unfixed": unfixed,
             "total_findings": payload["total_findings"],
         }
-        (extract_dir / "_FIX_REPORT.json").write_text(
-            json.dumps(report, indent=2), encoding="utf-8"
-        )
 
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
             for path in sorted(extract_dir.rglob("*")):
-                if path.is_file():
-                    zf.write(path, path.relative_to(extract_dir).as_posix())
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(extract_dir).as_posix()
+                if rel == FIX_REPORT_NAME:
+                    # Never ship a stale report from a previous fix pass, and
+                    # never let one re-enter the tree a re-scan reads.
+                    continue
+                zf.write(path, rel)
+            # Written straight into the archive rather than onto disk, so the
+            # report is delivered to the user without ever becoming a file
+            # that a later scan could mistake for their source.
+            zf.writestr(FIX_REPORT_NAME, json.dumps(report, indent=2))
         return Response(
             content=buffer.getvalue(),
             media_type="application/zip",

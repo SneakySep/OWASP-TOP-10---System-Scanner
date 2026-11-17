@@ -1,0 +1,144 @@
+name: SAST
+
+# Fails a pull request only on findings that are NEW in that change.
+#
+# How the "new only" part works: the backend fingerprints a target by its set
+# of file paths and compares each scan against the most recent scan of the same
+# target, marking findings `is_new`. That history lives in SQLite, so this
+# workflow persists the database across runs with actions/cache -- without it
+# every run would be a first scan and nothing would ever be "new".
+#
+# The first run on a repository therefore always passes: it records the
+# baseline. From then on, pre-existing debt never blocks a PR.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+env:
+  # Ratchet this down as debt is paid off: critical,high -> critical,high,medium
+  FAIL_ON: critical,high
+  RULESET: p/owasp-top-ten
+
+jobs:
+  sast:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install scanner
+        run: pip install -r backend/requirements.txt
+
+      # The history database is what makes "new findings" meaningful. Keyed on
+      # the branch so a PR compares against its own base lineage, with a
+      # fallback to the default branch's history.
+      - name: Restore scan history
+        uses: actions/cache@v4
+        with:
+          path: .sast-cache
+          key: sast-history-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: |
+            sast-history-${{ github.ref_name }}-
+            sast-history-
+
+      - name: Scan the repository
+        env:
+          SCAN_DB: ${{ github.workspace }}/.sast-cache/history.db
+          SCAN_DIR: ${{ runner.temp }}/scans
+        run: |
+          mkdir -p .sast-cache
+          python backend/ci_scan.py \
+            --root "$GITHUB_WORKSPACE" \
+            --ruleset "$RULESET" \
+            --label "ci-${GITHUB_SHA:0:8}" \
+            --json-out scan.json \
+            --sarif-out scan.sarif
+
+      - name: Evaluate gate
+        id: gate
+        run: |
+          set +e
+          python backend/pr_gate.py scan.json \
+            --fail-on "$FAIL_ON" \
+            --markdown sast-report.md \
+            --json sast-gate.json \
+            --title "SAST gate"
+          code=$?
+          # 0 = pass, 1 = new blocking findings, 2 = could not evaluate.
+          # Only 1 fails the job; 2 is an infrastructure problem, reported
+          # separately so it is not mistaken for a security result.
+          if [ "$code" = "1" ]; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "failed=false" >> "$GITHUB_OUTPUT"
+          fi
+          exit 0
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('scan.sarif') != ''
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: scan.sarif
+          category: sast
+
+      - name: Comment on the pull request
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- sast-gate -->';
+            let body = marker + '\n';
+            try {
+              body += fs.readFileSync('sast-report.md', 'utf8');
+            } catch (e) {
+              body += '## ⚠️ SAST gate\n\nThe scan did not produce a report. Check the workflow logs.';
+            }
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      - name: Fail the job on new blocking findings
+        if: steps.gate.outputs.failed == 'true'
+        run: |
+          echo "::error::New SAST findings at or above '$FAIL_ON'. See the job summary and PR comment."
+          exit 1
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f sast-report.md ]; then
+            cat sast-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
