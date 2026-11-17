@@ -5,7 +5,12 @@
 # and it means the image cannot be audited. Bump these deliberately.
 #
 # Versions verified against PyPI on 2026-11-17.
-fastapi==0.162.2
+#
+# fastapi is held at 0.141.0 deliberately: from 0.142.0 it requires
+# opentelemetry-api>=1.44.0, while semgrep pins opentelemetry-api~=1.37.0.
+# Those two cannot coexist, so 0.141.0 is the newest fastapi that installs
+# alongside the scanner. Revisit when semgrep moves its otel pin.
+fastapi==0.141.0
 uvicorn[standard]==0.54.0
 python-multipart==0.0.33
 
