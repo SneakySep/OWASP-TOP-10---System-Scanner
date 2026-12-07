@@ -6,14 +6,15 @@ with remediation guidance.
 
 ## Stack
 
-- **Frontend:** Next.js 14 (App Router), Tailwind CSS, Lucide icons
+- **Frontend:** Next.js 15 (App Router), Tailwind CSS, Lucide icons
 - **Backend:** Python 3.11, FastAPI
 - **Engine:** Semgrep CLI (`p/owasp-top-ten`) for source patterns, plus OSV
   for vulnerable dependencies
 
-Dependencies are pinned exactly (`backend/requirements.txt`,
-`frontend/package-lock.json`) so two runs of the same scan use the same engine
-and the same rules.
+Application dependencies are pinned exactly (`backend/requirements.txt`,
+`frontend/package-lock.json`). The Semgrep rulesets are registry references
+resolved at scan time, so pin or vendor the rules separately if you need
+byte-identical results across registry updates.
 
 ## Run with Docker (recommended)
 
@@ -21,9 +22,13 @@ and the same rules.
 docker compose up --build
 ```
 
-- Frontend: http://localhost:3000
+- Frontend: http://localhost:3001
 - Backend API: http://localhost:8000/api/scan
 - Health check: http://localhost:8000/api/health
+
+Docker publishes the dashboard on **3001** because host port 3000 is often
+already in use; `npm run dev` (below) still serves the frontend on 3000. Both
+origins are allowed by the backend by default.
 
 The first scan downloads the Semgrep ruleset and takes a minute or two;
 subsequent scans are faster (rules are cached in the `semgrep_cache` volume).
@@ -34,7 +39,7 @@ Backend:
 
 ```bash
 cd backend
-pip install fastapi "uvicorn[standard]" python-multipart semgrep
+pip install -r requirements.txt -r requirements-dev.txt
 uvicorn main:app --reload --port 8000
 ```
 
@@ -230,8 +235,12 @@ Notes and limits:
 
 ## Security notes
 
-- Uploads are validated (extension, size, ZIP magic bytes) before extraction.
+- Uploads are streamed to disk in bounded chunks and checked for extension,
+  size and ZIP magic bytes while writing; an oversized `Content-Length` is
+  rejected before the multipart body is parsed.
 - Each scan extracts into a unique `/tmp/scans/scan-<uuid>` directory.
+- Only files that produced findings are read into memory for autofix; the
+  target fingerprint is built from paths without reading source.
 - A `finally` block deletes the entire temp directory on success or failure.
 - Backend container runs as a non-root user (`appuser`).
 
@@ -243,7 +252,9 @@ environment variables; the defaults suit local docker-compose.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SAST_API_KEY` | unset | When set, every `/api/*` request must send `X-API-Key`. Unset leaves the API open. |
+| `SAST_API_KEY` | unset | When set, every `/api/*` request (except `/api/health` and CORS preflight) must send `X-API-Key`. Unset leaves the API open. The dashboard's Settings page can store a key for the current tab. |
+| `SAST_CORS_ORIGINS` | localhost/127.0.0.1 on 3000 and 3001, `frontend:3000` | Comma-separated browser origins allowed to call the API. |
+| `SAST_TRUST_PROXY_HEADERS` | unset | Set to `1` only when a trusted reverse proxy sets `X-Forwarded-For`; otherwise the header is ignored for rate-limit bucketing. |
 | `SAST_RATE_LIMIT` | `30` | Requests per client per window. `0` disables limiting. |
 | `SAST_RATE_WINDOW` | `60` | Window length in seconds. |
 | `SAST_MAX_CONCURRENT_SCANS` | `2` | Simultaneous scans. Extra requests queue, then get `503`. |
@@ -308,9 +319,18 @@ can be ratcheted down as debt is paid off.
 scans the checkout, uploads SARIF to GitHub code scanning, comments the report
 on the PR, and fails the job only on new blocking findings. The scan history
 database is persisted with `actions/cache`, which is what makes "new"
-meaningful — without it every run is a first scan. The first run on a
-repository always passes, because it establishes the baseline.
+meaningful — without it every run is a first scan. Pull request runs restore
+the base branch's history and never save their own, so a finding introduced by
+a PR cannot become its own baseline; main-branch pushes record the baseline.
+CI also passes the repository slug as a stable target id, so adding or deleting
+a file does not reset the comparison. The first run on a repository always
+passes, because it establishes the baseline.
 
 `backend/ci_scan.py` is the CI entry point (pack the checkout, scan it, write
 `scan.json` and `scan.sarif`); it is a module rather than an inline script so it
-can be tested and debugged like the rest of the code.
+can be tested and debugged like the rest of the code. It scans once and renders
+SARIF from the same payload the gate evaluates, rather than running Semgrep a
+second time. The deliberately vulnerable samples under `test-fixtures/` are
+excluded from this self-scan: they are test data the suite exercises, not the
+project's own code, and reporting their planted flaws to code scanning would be
+pure noise.

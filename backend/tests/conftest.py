@@ -38,6 +38,7 @@ def make_zip():
 def client(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
 
+    import guards
     import main
     import store
 
@@ -45,5 +46,11 @@ def client(tmp_path, monkeypatch):
     # every call, so patching the module attribute is enough.
     monkeypatch.setattr(store, "DB_PATH", tmp_path / "history.db")
 
-    with TestClient(main.app) as test_client:
-        yield test_client
+    # The limiter is process-global, so a suite full of requests from the same
+    # TestClient host would otherwise exhaust the default budget mid-run.
+    guards.rate_limiter.reset()
+    try:
+        with TestClient(main.app) as test_client:
+            yield test_client
+    finally:
+        guards.rate_limiter.reset()

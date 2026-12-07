@@ -52,20 +52,31 @@ RATE_LIMIT = _int_env("SAST_RATE_LIMIT", 30)
 RATE_WINDOW = max(1, _int_env("SAST_RATE_WINDOW", 60))
 MAX_CONCURRENT_SCANS = max(1, _int_env("SAST_MAX_CONCURRENT_SCANS", 2))
 SCAN_QUEUE_TIMEOUT = max(0, _int_env("SAST_SCAN_QUEUE_TIMEOUT", 30))
+# X-Forwarded-For is client-controlled unless a trusted reverse proxy sets it.
+# Only honour it when the deployment explicitly says a proxy is in front.
+TRUST_PROXY_HEADERS = os.environ.get(
+    "SAST_TRUST_PROXY_HEADERS", ""
+).strip().lower() in {"1", "true", "yes", "on"}
+# Safety valve: a botnet with many source addresses must not grow the limiter
+# dictionary without bound.
+MAX_TRACKED_CLIENTS = 10_000
 
 
 def client_id(request: Request) -> str:
     """Identity used for rate limiting.
 
-    Behind a proxy every request would otherwise share the proxy's address, so
-    the first hop of ``X-Forwarded-For`` wins when present. This is only a
-    rate-limit bucket key, never an authorization decision.
+    Behind a trusted proxy every request would otherwise share the proxy's
+    address, so the first hop of ``X-Forwarded-For`` wins when enabled. When
+    the backend is published directly (the default docker-compose setup), the
+    header is ignored: trusting it lets any client choose a fresh bucket key
+    and bypass the limit.
     """
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        if first:
-            return first
+    if TRUST_PROXY_HEADERS:
+        forwarded = request.headers.get("x-forwarded-for")
+        if forwarded:
+            first = forwarded.split(",")[0].strip()
+            if first:
+                return first
     return request.client.host if request.client else "unknown"
 
 
@@ -89,15 +100,30 @@ def require_api_key(request: Request) -> None:
 class RateLimiter:
     """Sliding-window limiter: at most `limit` hits per `window` seconds.
 
-    A deque of timestamps per client, pruned on every check. Memory is bounded
-    by the number of distinct clients seen within one window.
+    A deque of timestamps per client, pruned on every check. Stale client keys
+    are swept periodically and the dictionary has a hard cap, so memory stays
+    bounded even under a stream of distinct source addresses.
     """
 
     def __init__(self, limit: int, window: int) -> None:
         self.limit = limit
         self.window = window
         self._hits: dict[str, deque[float]] = {}
+        self._last_sweep = time.monotonic()
         self._lock = threading.Lock()
+
+    def _sweep(self, cutoff: float) -> None:
+        """Drop buckets that have had no activity within the window.
+
+        Caller holds ``self._lock``.
+        """
+        stale = [
+            key
+            for key, hits in self._hits.items()
+            if not hits or hits[-1] < cutoff
+        ]
+        for key in stale:
+            del self._hits[key]
 
     def check(self, key: str) -> None:
         """Record a hit for `key`, raising 429 when the window is full."""
@@ -106,6 +132,12 @@ class RateLimiter:
         now = time.monotonic()
         cutoff = now - self.window
         with self._lock:
+            if now - self._last_sweep >= self.window:
+                self._sweep(cutoff)
+                self._last_sweep = now
+            if key not in self._hits and len(self._hits) >= MAX_TRACKED_CLIENTS:
+                # Evict an arbitrary bucket rather than grow without bound.
+                del self._hits[next(iter(self._hits))]
             hits = self._hits.setdefault(key, deque())
             while hits and hits[0] < cutoff:
                 hits.popleft()

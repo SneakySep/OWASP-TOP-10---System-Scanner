@@ -22,11 +22,18 @@ import sys
 import zipfile
 from pathlib import Path
 
+from reports import to_sarif
+
 # Directories that are never source and would only slow the scan down.
+#
+# `test-fixtures` holds a deliberately vulnerable sample and its fixed twin.
+# Scanning them would post the planted vulnerabilities to code scanning as if
+# they were the project's own, so they are excluded from the repo's self-scan;
+# they are exercised by the test suite instead.
 SKIP_DIRS = {
     ".git", "node_modules", ".next", "__pycache__", ".venv", "venv",
     "dist", "build", ".sast-cache", ".pytest_cache", ".perch", ".freebuff",
-    "coverage", ".mypy_cache", ".ruff_cache",
+    "coverage", ".mypy_cache", ".ruff_cache", "test-fixtures",
 }
 
 # Matches the backend's per-file autofix ceiling; larger files are skipped.
@@ -59,8 +66,13 @@ def pack_repository(root: Path) -> tuple[bytes, int]:
     return buffer.getvalue(), count
 
 
-def scan(root: Path, ruleset: str, label: str) -> dict:
-    """Run the real scan endpoint against `root` and return the JSON payload."""
+def scan(root: Path, ruleset: str, label: str, target: str = "") -> dict:
+    """Run the real scan endpoint against `root` and return the JSON payload.
+
+    ``target`` is the stable history identity for this repository. Passing it
+    keeps baselines comparable when a pull request adds or deletes a file; the
+    default path-set fingerprint would otherwise treat that as a new project.
+    """
     from fastapi.testclient import TestClient
 
     import main
@@ -74,38 +86,13 @@ def scan(root: Path, ruleset: str, label: str) -> dict:
     response = client.post(
         "/api/scan",
         files={"file": ("repo.zip", archive, "application/zip")},
-        data={"ruleset": ruleset, "label": label},
+        data={"ruleset": ruleset, "label": label, "target": target},
     )
     if response.status_code != 200:
         raise RuntimeError(
             f"scan failed with HTTP {response.status_code}: {response.text[:400]}"
         )
     return response.json()
-
-
-def scan_sarif(root: Path, ruleset: str, label: str) -> str:
-    """Second pass asking for SARIF, so code scanning gets a log too.
-
-    A separate request rather than a conversion of the JSON payload: the
-    endpoint is the single source of truth for both formats, and the history
-    row written here is harmless (same target, same findings).
-    """
-    from fastapi.testclient import TestClient
-
-    import main
-
-    archive, _ = pack_repository(root)
-    client = TestClient(main.app)
-    response = client.post(
-        "/api/scan",
-        files={"file": ("repo.zip", archive, "application/zip")},
-        data={"ruleset": ruleset, "label": label, "format": "sarif"},
-    )
-    if response.status_code != 200:
-        raise RuntimeError(
-            f"SARIF scan failed with HTTP {response.status_code}: {response.text[:400]}"
-        )
-    return response.text
 
 
 def main_cli(argv: list[str] | None = None) -> int:
@@ -121,19 +108,31 @@ def main_cli(argv: list[str] | None = None) -> int:
         help="Semgrep ruleset to use.",
     )
     parser.add_argument("--label", default="", help="Label for the scan history row.")
+    parser.add_argument(
+        "--target",
+        default=os.environ.get("GITHUB_REPOSITORY", ""),
+        help=(
+            "Stable history identity (default: $GITHUB_REPOSITORY). "
+            "Keeps the baseline chain when files are added or deleted."
+        ),
+    )
     parser.add_argument("--json-out", default="scan.json")
     parser.add_argument("--sarif-out", default="scan.sarif")
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve()
     label = args.label or f"ci-{os.environ.get('GITHUB_SHA', 'local')[:8]}"
+    target = args.target.strip() or f"ci:{root}"
 
     try:
-        payload = scan(root, args.ruleset, label)
+        payload = scan(root, args.ruleset, label, target)
         Path(args.json_out).write_text(json.dumps(payload, indent=2), encoding="utf-8")
         print(f"findings: {payload.get('total_findings', 0)}")
 
-        sarif = scan_sarif(root, args.ruleset, label)
+        # Build SARIF from the same payload instead of running Semgrep twice.
+        # /api/scan uses this exact converter, so the log is identical while
+        # the second scan (and its duplicate history row) disappears.
+        sarif = json.dumps(to_sarif(payload), indent=2)
         Path(args.sarif_out).write_text(sarif, encoding="utf-8")
         print(f"wrote {args.json_out} and {args.sarif_out}")
     except Exception as exc:  # noqa: BLE001 - reported as a CI infrastructure error

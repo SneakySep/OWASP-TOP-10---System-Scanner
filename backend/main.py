@@ -35,19 +35,22 @@ from reports import to_sarif, to_unified_diff
 
 app = FastAPI(title="SAST Scanner API", version="1.0.0")
 
-# The Next.js frontend runs in its own container; allow its origin.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://frontend:3000",
-    ],
-    allow_methods=["*"],
-    allow_headers=["*"],
-    # Fix and patch responses report counts in headers; a cross-origin browser
-    # can only read headers that are explicitly exposed.
-    expose_headers=["X-Fixes-Applied", "X-Fixes-Unfixed", "Content-Disposition"],
-)
+# The Next.js frontend runs in its own container. Docker publishes the
+# dashboard on 3001 (3000 is often taken by another local project), while
+# `npm run dev` uses 3000, so both are defaults. Deployments with a different
+# origin can override the list with a comma-separated SAST_CORS_ORIGINS.
+DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
+    "http://127.0.0.1:3001",
+    "http://frontend:3000",
+]
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.environ.get("SAST_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+] or DEFAULT_CORS_ORIGINS
 
 
 @app.middleware("http")
@@ -55,16 +58,31 @@ async def guard_requests(request, call_next):
     """Apply API-key auth and per-client rate limiting to every /api route.
 
     Health checks are exempt so a container orchestrator's probe is never
-    rate limited or locked out by a missing key.
+    rate limited or locked out by a missing key. CORS preflight requests are
+    exempt too: they carry no API key by design, and the CORS middleware must
+    be allowed to answer them.
 
     The guards raise ``HTTPException``; it is converted to a response here
     because an exception raised in middleware sits outside FastAPI's exception
     handlers and would otherwise surface as a 500.
     """
-    if request.url.path.startswith("/api") and request.url.path != "/api/health":
+    path = request.url.path
+    guarded = path.startswith("/api") and path != "/api/health"
+    if guarded and request.method != "OPTIONS":
+        # Reject an oversized upload from its Content-Length header, before
+        # Starlette has parsed (and spooled) the whole multipart body.
+        if path in ("/api/scan", "/api/fix") and request.method == "POST":
+            length = request.headers.get("content-length", "")
+            if length.isdigit() and int(length) > MAX_UPLOAD_BYTES + 1024 * 1024:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": "Upload exceeds the 100 MB limit."},
+                )
         try:
-            require_api_key(request)
+            # Rate-limit first so a client cannot brute-force the API key for
+            # free; a failed key attempt still consumes a slot.
             rate_limiter.check(client_id(request))
+            require_api_key(request)
         except HTTPException as exc:
             return JSONResponse(
                 status_code=exc.status_code,
@@ -73,6 +91,20 @@ async def guard_requests(request, call_next):
             )
     return await call_next(request)
 
+
+# Added after the guard so CORS is the outermost middleware: its headers must
+# also be present on the guard's 401/429 responses, or the browser reports a
+# CORS failure instead of the real error.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    # Fix and patch responses report counts in headers; a cross-origin browser
+    # can only read headers that are explicitly exposed.
+    expose_headers=["X-Fixes-Applied", "X-Fixes-Unfixed", "Content-Disposition"],
+)
+
 SCAN_DIR = Path(os.environ.get("SCAN_DIR", "/tmp/scans"))
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB, compressed
 MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB once extracted
@@ -80,6 +112,10 @@ MAX_UNCOMPRESSED_BYTES = 500 * 1024 * 1024  # 500 MB once extracted
 MAX_ARCHIVE_FILES = 5_000
 # Reject entries that inflate more than 200x (zip-bomb guard).
 MAX_COMPRESSION_RATIO = 200
+# Files larger than this are skipped when collecting source for autofix; the
+# same ceiling is used for the target fingerprint so existing history chains
+# keep matching.
+MAX_FIX_FILE_BYTES = 1_000_000
 ALLOWED_EXTENSIONS = {".zip"}
 ALLOWED_SCAN_FORMATS = {"json", "sarif"}
 ALLOWED_FIX_FORMATS = {"zip", "patch"}
@@ -214,17 +250,46 @@ def classify_owasp(rule_id: str, message: str) -> str:
     return "A05:2021-Security Misconfiguration"
 
 
-def validate_zip(filename: str, data: bytes) -> None:
-    """Reject anything that is not a .zip and anything oversized."""
+def save_upload(upload: UploadFile, dest: Path) -> None:
+    """Stream an upload to ``dest`` with a hard size and magic-byte check.
+
+    Reading the whole file into memory first meant a huge (or slow) upload was
+    accepted by Starlette before the 100 MB limit could reject it. This copies
+    from the already-spooled temp file in bounded chunks, so memory use stays
+    flat and the limit is enforced while writing.
+    """
+    filename = upload.filename or ""
     if not filename or Path(filename).suffix.lower() not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only .zip uploads are accepted.")
-    if not data:
+
+    total = 0
+    try:
+        with dest.open("wb") as out:
+            while True:
+                chunk = upload.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="Upload exceeds the 100 MB limit.",
+                    )
+                out.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
+
+    if total == 0:
+        dest.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Upload exceeds the 100 MB limit.")
-    # ZIP magic bytes: PK\x03\x04
-    if data[:4] != b"PK\x03\x04":
-        raise HTTPException(status_code=400, detail="File is not a valid zip archive.")
+    with dest.open("rb") as check:
+        valid_magic = check.read(4) == b"PK\x03\x04"
+    if not valid_magic:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400, detail="File is not a valid zip archive."
+        )
 
 
 def normalize_rel_path(path: str) -> str:
@@ -308,15 +373,20 @@ def validate_format(value: str, allowed: set[str], default: str) -> str:
     return fmt
 
 
-def run_semgrep(scan_dir: Path, ruleset: str = DEFAULT_RULESET) -> dict:
-    """Run Semgrep against the extracted tree and return parsed JSON results."""
-    results_path = scan_dir / "results.json"
+def run_semgrep(source_dir: Path, ruleset: str = DEFAULT_RULESET) -> dict:
+    """Run Semgrep against the extracted source and return parsed JSON results.
+
+    The command runs from ``source_dir`` and targets ``.``, so Semgrep never
+    sees the upload archive or its own output file, and reported paths are
+    relative to the extracted tree.
+    """
+    results_path = source_dir.parent / "results.json"
     command = [
         "semgrep", "scan",
         "--config", ruleset,
         "--json",
         "--output", str(results_path),
-        str(scan_dir),
+        ".",
     ]
     try:
         process = subprocess.run(
@@ -324,7 +394,7 @@ def run_semgrep(scan_dir: Path, ruleset: str = DEFAULT_RULESET) -> dict:
             capture_output=True,
             text=True,
             timeout=600,
-            cwd=str(scan_dir),
+            cwd=str(source_dir),
             env={**os.environ, "SEMGREP_SEND_METRICS": "off"},
         )
     except subprocess.TimeoutExpired as exc:
@@ -446,27 +516,70 @@ def enrich(raw: dict, file_lines: dict[str, list[str]] | None = None) -> dict:
     }
 
 
-def collect_file_lines(root: Path) -> dict[str, list[str]]:
-    """Read the extracted tree into {relative_posix_path: [lines]} for autofix.
+def _read_file_lines(path: Path) -> list[str] | None:
+    """Read one source file for autofix, or None when it is not usable."""
+    try:
+        if path.stat().st_size > MAX_FIX_FILE_BYTES:
+            return None
+        return path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+
+
+def collect_file_lines(
+    root: Path, only: set[str] | None = None
+) -> dict[str, list[str]]:
+    """Read source files into {relative_posix_path: [lines]} for autofix.
+
+    Pass ``only`` with the paths Semgrep actually reported to avoid reading the
+    entire extracted tree: a large repository can be hundreds of megabytes of
+    source, and the web process should not materialise all of it in RAM.
 
     Our own ``_FIX_REPORT.json`` is skipped: it is generated output, and
     including it would feed a re-scanned fixed archive a file that was never
     part of the user's project.
     """
     out: dict[str, list[str]] = {}
+    if only is not None:
+        root_resolved = root.resolve()
+        for rel in sorted(only):
+            path = (root / rel).resolve()
+            if not path.is_relative_to(root_resolved) or not path.is_file():
+                continue
+            lines = _read_file_lines(path)
+            if lines is not None:
+                out[rel] = lines
+        return out
+
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
         if path.name == FIX_REPORT_NAME:
             continue
+        lines = _read_file_lines(path)
+        if lines is not None:
+            out[path.relative_to(root).as_posix()] = lines
+    return out
+
+
+def collect_source_paths(root: Path) -> list[str]:
+    """Relative paths of the files that identify a scan target.
+
+    Used for the history fingerprint. It stats each file but never reads it,
+    and applies the same size ceiling as the autofix collector so existing
+    history chains keep matching after the memory fix.
+    """
+    paths: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.name == FIX_REPORT_NAME:
+            continue
         try:
-            if path.stat().st_size > 1_000_000:
-                continue  # skip huge files; fix suggestions aren't worth it
-            text = path.read_text(encoding="utf-8", errors="replace")
+            if path.stat().st_size > MAX_FIX_FILE_BYTES:
+                continue
         except OSError:
             continue
-        out[path.relative_to(root).as_posix()] = text.splitlines()
-    return out
+        paths.append(path.relative_to(root).as_posix())
+    return paths
 
 
 def scan_extracted(
@@ -476,13 +589,21 @@ def scan_extracted(
 ) -> dict:
     """Scan an extracted tree and return the enriched dashboard payload.
 
-    ``file_lines`` lets callers that already read the tree (``/api/fix``)
-    avoid a second pass over every file.
+    Only files that produced findings are read for autofix. ``file_lines`` may
+    be a dict the caller wants populated (``/api/fix`` uses it later to patch
+    the same files) or may be pre-populated to avoid a second read.
     """
     raw = run_semgrep(extract_dir, ruleset)
-    payload = enrich(
-        raw, file_lines if file_lines is not None else collect_file_lines(extract_dir)
-    )
+    lines = file_lines if file_lines is not None else {}
+    needed = {
+        normalize_rel_path(result.get("path", ""))
+        for result in raw.get("results", [])
+        if result.get("path")
+    }
+    missing = {rel for rel in needed if rel and rel not in lines}
+    if missing:
+        lines.update(collect_file_lines(extract_dir, only=missing))
+    payload = enrich(raw, lines)
     return merge_dependency_findings(payload, extract_dir)
 
 
@@ -542,6 +663,7 @@ def scan(
     ruleset: str = Form(DEFAULT_RULESET),
     label: str = Form(""),
     format: str = Form("json"),
+    target: str = Form(""),
 ) -> Response:
     """Scan an upload and return the enriched dashboard payload.
 
@@ -553,40 +675,55 @@ def scan(
     recent previous scan of the same target (same set of file paths), so the
     response carries a ``baseline`` of new / fixed / unchanged findings.
     ``format=sarif`` returns a SARIF 2.1.0 log instead of the dashboard JSON.
+
+    ``target`` overrides the history identity. The dashboard leaves it empty
+    and gets the default path-set fingerprint; CI passes a stable repository
+    id so adding or deleting a file does not turn every run into a first scan.
     """
     validate_ruleset(ruleset)
     output_format = validate_format(format, ALLOWED_SCAN_FORMATS, "json")
-    data = file.file.read()
-    validate_zip(file.filename or "", data)
     target_label = (label or file.filename or "upload.zip").strip()[:200]
+    target_id = target.strip()[:200]
 
     # Admission control: the Semgrep subprocess is the expensive part, so only
     # a bounded number may run at once. Excess requests queue briefly, then
     # get a 503 rather than dragging the whole box down.
     with scan_gate:
-        return _run_scan(data, ruleset, target_label, output_format)
+        return _run_scan(
+            file, ruleset, target_label, output_format, target_id
+        )
 
 
-def _run_scan(data: bytes, ruleset: str, target_label: str, output_format: str) -> Response:
+def _run_scan(
+    upload: UploadFile,
+    ruleset: str,
+    target_label: str,
+    output_format: str,
+    target_id: str = "",
+) -> Response:
     """The scan body, run inside the admission gate."""
     # Unique temp directory per scan; never reuse, never predictable.
     scan_dir = SCAN_DIR / f"scan-{uuid.uuid4().hex}"
     scan_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        # 1. Extract the zip safely.
+        # 1. Stream the upload to disk, then extract it safely.
         zip_path = scan_dir / "upload.zip"
-        zip_path.write_bytes(data)
+        save_upload(upload, zip_path)
         extract_dir = scan_dir / "source"
         extract_dir.mkdir()
         extract_zip(zip_path, extract_dir)
 
-        # 2. Read the tree once: autofix and the target fingerprint share it.
-        file_lines = collect_file_lines(extract_dir)
-        payload = scan_extracted(extract_dir, ruleset, file_lines)
+        # 2. Scan. Only files with findings are read for autofix.
+        payload = scan_extracted(extract_dir, ruleset)
 
         # 3. Compare with the previous scan of this target, then record it.
-        fingerprint = store.fingerprint_of(file_lines)
+        # The default fingerprint needs paths only, not file contents. CI can
+        # supply a stable id so a new or deleted file does not reset history.
+        if target_id:
+            fingerprint = store.fingerprint_of([f"target:{target_id}"])
+        else:
+            fingerprint = store.fingerprint_of(collect_source_paths(extract_dir))
         previous = store.latest_for(fingerprint, exclude_scan_id=payload["scan_id"])
         if previous is not None:
             store.annotate_baseline(payload, previous)
@@ -630,28 +767,28 @@ def fix(
     """
     validate_ruleset(ruleset)
     fix_format = validate_format(format, ALLOWED_FIX_FORMATS, "zip")
-    data = file.file.read()
-    validate_zip(file.filename or "", data)
 
     # Same admission control as /api/scan: /api/fix runs a full Semgrep scan
     # before it can apply anything.
     with scan_gate:
-        return _run_fix(data, ruleset, fix_format)
+        return _run_fix(file, ruleset, fix_format)
 
 
-def _run_fix(data: bytes, ruleset: str, fix_format: str) -> Response:
+def _run_fix(upload: UploadFile, ruleset: str, fix_format: str) -> Response:
     """The fix body, run inside the admission gate."""
     scan_dir = SCAN_DIR / f"fix-{uuid.uuid4().hex}"
     scan_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         zip_path = scan_dir / "upload.zip"
-        zip_path.write_bytes(data)
+        save_upload(upload, zip_path)
         extract_dir = scan_dir / "source"
         extract_dir.mkdir()
         extract_zip(zip_path, extract_dir)
 
-        file_lines = collect_file_lines(extract_dir)
+        # scan_extracted fills this with the files that produced findings --
+        # exactly the files this endpoint may need to patch.
+        file_lines: dict[str, list[str]] = {}
         payload = scan_extracted(extract_dir, ruleset, file_lines)
 
         # Group candidate fixes per file in report order.
@@ -695,17 +832,23 @@ def _run_fix(data: bytes, ruleset: str, fix_format: str) -> Response:
                         continue
                     existing = merged[key]
                     # Mergeable when the replacement keeps the same anchor
-                    # line and only appends new lines (import insertions).
-                    mergeable = (
-                        len(r.split("\n")) > 1
-                        and r.split("\n")[0] == existing.split("\n")[0]
-                    )
+                    # line and only appends new lines, or when both edits are
+                    # zero-width insertions at the same point (two fixers
+                    # adding an import after the same import block).
+                    if s == e + 1:
+                        mergeable = True
+                    else:
+                        mergeable = (
+                            len(r.split("\n")) > 1
+                            and r.split("\n")[0] == existing.split("\n")[0]
+                        )
                     if not mergeable:
                         collision = True
                         break
                     touched.append((key, existing))
-                    extra = [ln for ln in r.split("\n")[1:]
-                             if ln not in existing.split("\n")]
+                    existing_lines = existing.split("\n")
+                    extra = [ln for ln in r.split("\n")
+                             if ln not in existing_lines]
                     if extra:
                         merged[key] = existing + "\n" + "\n".join(extra)
                 if collision:

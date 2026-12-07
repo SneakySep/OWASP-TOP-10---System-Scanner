@@ -16,7 +16,7 @@ import {
   collectFromInput,
   type PickedFile,
 } from "@/lib/collectFiles";
-import { apiUrl, getRuleset } from "@/lib/api";
+import { apiHeaders, apiUrl, getRuleset } from "@/lib/api";
 import { scanArtifacts, useScanSession } from "@/lib/scanSession";
 import type { ScanPayload } from "@/components/ScanResults";
 
@@ -118,6 +118,7 @@ export function useScanFlow() {
         const res = await fetch(apiUrl("/api/scan"), {
           method: "POST",
           body: form,
+          headers: apiHeaders(),
           signal: controller.signal,
         });
         if (!res.ok) {
@@ -185,6 +186,7 @@ export function useScanFlow() {
       const res = await fetch(apiUrl("/api/fix"), {
         method: "POST",
         body: form,
+        headers: apiHeaders(),
       });
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}));
@@ -272,6 +274,7 @@ export function useScanFlow() {
       const res = await fetch(apiUrl("/api/fix"), {
         method: "POST",
         body: form,
+        headers: apiHeaders(),
       });
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}));
@@ -354,6 +357,7 @@ export function useScanFlow() {
       const res = await fetch(apiUrl("/api/scan"), {
         method: "POST",
         body: form,
+        headers: apiHeaders(),
       });
       if (!res.ok) {
         const detail = await res.json().catch(() => ({}));

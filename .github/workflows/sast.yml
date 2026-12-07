@@ -2,14 +2,22 @@ name: SAST
 
 # Fails a pull request only on findings that are NEW in that change.
 #
-# How the "new only" part works: the backend fingerprints a target by its set
-# of file paths and compares each scan against the most recent scan of the same
-# target, marking findings `is_new`. That history lives in SQLite, so this
-# workflow persists the database across runs with actions/cache -- without it
-# every run would be a first scan and nothing would ever be "new".
+# How the "new only" part works: the backend compares each scan against the
+# most recent scan of the same target, marking findings `is_new`. That history
+# lives in SQLite, so this workflow persists the database across runs with
+# actions/cache -- without it every run would be a first scan and nothing would
+# ever be "new".
 #
-# The first run on a repository therefore always passes: it records the
-# baseline. From then on, pre-existing debt never blocks a PR.
+# CI passes a stable target id (the repository slug) instead of relying on the
+# backend's path-set fingerprint: a PR that adds or deletes a file must still
+# compare against the base branch, not look like a brand-new project. Pull
+# request runs restore only the base branch's history and never save their own:
+# if a PR's finding became part of its own baseline, a later push would see it
+# as pre-existing and the gate could be bypassed.
+#
+# A run with no usable prior history passes: it establishes the baseline.
+# Main-branch pushes persist it; from then on, pre-existing debt never blocks a
+# pull request.
 
 on:
   pull_request:
@@ -32,39 +40,52 @@ jobs:
   sast:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      # Actions are pinned to full commit SHAs, not tags: a tag can be silently
+      # repointed by the action owner, which is a supply-chain risk in a
+      # security tool's own CI. Bump the SHA (and its trailing comment) together.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
       - name: Install scanner
         run: pip install -r backend/requirements.txt
 
-      # The history database is what makes "new findings" meaningful. Keyed on
-      # the branch so a PR compares against its own base lineage, with a
-      # fallback to the default branch's history.
+      # The history database is what makes "new findings" meaningful. A pull
+      # request restores the base branch's history only; nothing generic, so it
+      # cannot pick up another pull request's cache.
       - name: Restore scan history
-        uses: actions/cache@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .sast-cache
-          key: sast-history-${{ github.ref_name }}-${{ github.run_id }}
+          key: sast-history-${{ github.base_ref || github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            sast-history-${{ github.ref_name }}-
-            sast-history-
+            sast-history-${{ github.base_ref || github.ref_name }}-
 
       - name: Scan the repository
         env:
           SCAN_DB: ${{ github.workspace }}/.sast-cache/history.db
           SCAN_DIR: ${{ runner.temp }}/scans
+          TARGET: ${{ github.repository }}
         run: |
           mkdir -p .sast-cache
           python backend/ci_scan.py \
             --root "$GITHUB_WORKSPACE" \
             --ruleset "$RULESET" \
             --label "ci-${GITHUB_SHA:0:8}" \
+            --target "$TARGET" \
             --json-out scan.json \
             --sarif-out scan.sarif
+
+      # Only main (and manual runs) records history. A PR run must stay a
+      # comparison against the base branch, not against its own earlier run.
+      - name: Save scan history
+        if: success() && github.event_name != 'pull_request'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .sast-cache
+          key: sast-history-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Evaluate gate
         id: gate
@@ -89,7 +110,7 @@ jobs:
       - name: Upload SARIF to code scanning
         if: always() && hashFiles('scan.sarif') != ''
         continue-on-error: true
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           sarif_file: scan.sarif
           category: sast
@@ -97,7 +118,7 @@ jobs:
       - name: Comment on the pull request
         if: always() && github.event_name == 'pull_request'
         continue-on-error: true
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const fs = require('fs');

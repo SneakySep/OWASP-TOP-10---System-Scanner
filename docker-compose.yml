@@ -10,7 +10,8 @@ services:
       - SCAN_DB=/data/history.db
       - SEMGREP_SEND_METRICS=off
       # Admission control. Uncomment and set SAST_API_KEY to require an
-      # X-API-Key header on every /api call (see README).
+      # X-API-Key header on every /api call, then enter the same key under
+      # Settings in the dashboard (see README).
       # - SAST_API_KEY=change-me
       - SAST_RATE_LIMIT=30
       - SAST_RATE_WINDOW=60
@@ -30,7 +31,8 @@ services:
         NEXT_PUBLIC_API_URL: http://localhost:8000
     container_name: sast-frontend
     ports:
-      - "3000:3000"
+      # Host 3000 is used by another local project (PaLaro dev server).
+      - "3001:3000"
     depends_on:
       - backend
     restart: unless-stopped

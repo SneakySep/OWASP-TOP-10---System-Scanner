@@ -82,11 +82,17 @@ def _describe(finding: dict) -> str:
 
 
 def _flatten(payload: dict) -> list[dict]:
-    return [
-        finding
-        for group in payload.get("groups", []) or []
-        for finding in group.get("findings", []) or []
-    ]
+    groups = payload.get("groups")
+    if not isinstance(groups, list):
+        return []
+    findings: list[dict] = []
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        items = group.get("findings")
+        if isinstance(items, list):
+            findings.extend(item for item in items if isinstance(item, dict))
+    return findings
 
 
 def _normalize_threshold(values: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
@@ -116,7 +122,9 @@ def evaluate(payload: dict, fail_on: tuple[str, ...] = DEFAULT_FAIL_ON) -> GateR
     and never fails the build, because every finding in it is pre-existing by
     definition.
     """
-    baseline = payload.get("baseline") or None
+    baseline = payload.get("baseline")
+    if not isinstance(baseline, dict):
+        baseline = None
     findings = _flatten(payload)
     result = GateResult(
         passed=True,
@@ -128,15 +136,18 @@ def evaluate(payload: dict, fail_on: tuple[str, ...] = DEFAULT_FAIL_ON) -> GateR
     if baseline is None:
         return result
 
-    counts = baseline.get("counts") or {}
+    counts = baseline.get("counts")
+    if not isinstance(counts, dict):
+        counts = {}
     result.fixed_count = int(counts.get("fixed") or 0)
     result.unchanged_count = int(counts.get("unchanged") or 0)
 
     # Prefer the per-finding flags (they carry severity and location); fall
     # back to the baseline's own new-findings list if the groups were pruned.
     new_findings = [f for f in findings if f.get("is_new")]
-    if not new_findings and baseline.get("new"):
-        new_findings = list(baseline["new"])
+    baseline_new = baseline.get("new")
+    if not new_findings and isinstance(baseline_new, list):
+        new_findings = [f for f in baseline_new if isinstance(f, dict)]
 
     result.new_findings = new_findings
     # Exact set membership, not a rank cutoff: a threshold like

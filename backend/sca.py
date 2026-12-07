@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -39,8 +40,12 @@ OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{vuln_id}"
 # severity, no summary, no fixed versions. Those live on the per-advisory
 # detail endpoint, so every hit has to be hydrated before it is worth showing.
 # Hydration is capped and cached because a big lockfile can hit the same
-# advisory many times.
+# advisory many times. The wall-clock budget matters more than the count: 120
+# sequential fetches with a 20 s timeout could otherwise hold a scan slot for
+# the better part of an hour.
 MAX_HYDRATIONS = 120
+HYDRATION_BUDGET_SECONDS = 45
+DETAIL_TIMEOUT = 5
 
 # Hard ceiling on packages queried per scan. A monorepo with 3,000 deps would
 # otherwise make one scan into thousands of requests.
@@ -48,7 +53,7 @@ MAX_PACKAGES = 400
 
 # Advisories only matter if they can actually be reached; OSV reports the
 # fixed versions, which is what the remediation text points at.
-REQUEST_TIMEOUT = 20
+REQUEST_TIMEOUT = 10
 
 # Lockfile names we understand -> parser key.
 LOCKFILES = {
@@ -261,34 +266,119 @@ def _parse_requirements(path: Path) -> list[Package]:
     return out
 
 
-_GO_REQUIRE = re.compile(r"^\s*(?P<name>[\w.\-/]+)\s+v(?P<version>[\w.\-+]+)")
+_GO_REQUIRE = re.compile(
+    r"^(?P<name>[\w.\-/]+)\s+v(?P<version>[\w.\-+]+)(?:\s|$)"
+)
+_GO_BLOCK = re.compile(r"^(require|replace|exclude)\s*\(\s*(?://.*)?$")
+_GO_SINGLE = re.compile(r"^(require|replace|exclude)\s+(.+)$")
+
+
+def _go_without_comment(line: str) -> str:
+    return re.split(r"\s+//", line, maxsplit=1)[0].strip()
+
+
+def _go_directives(text: str):
+    """Yield (keyword, body) for require/replace/exclude, block or single."""
+    block: str | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//"):
+            continue
+        if block is not None:
+            if line.startswith(")"):
+                block = None
+                continue
+            body = _go_without_comment(line)
+            if body:
+                yield block, body
+            continue
+
+        block_match = _GO_BLOCK.match(line)
+        if block_match:
+            block = block_match.group(1)
+            continue
+        single_match = _GO_SINGLE.match(line)
+        if single_match:
+            body = _go_without_comment(single_match.group(2))
+            if body:
+                yield single_match.group(1), body
 
 
 def _parse_go_mod(path: Path) -> list[Package]:
+    """Parse ``go.mod`` require directives and apply exclude/replace rules.
+
+    A plain ``require`` line is not always what the build uses: ``replace`` can
+    point at a fork or a local directory, and ``exclude`` removes a version.
+    Querying the original version would produce false positives (or false
+    negatives) for both cases, so they are resolved before OSV sees anything.
+    """
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return []
 
-    out: list[Package] = []
-    in_block = False
-    for line in text.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("require ("):
-            in_block = True
-            continue
-        if in_block and stripped == ")":
-            in_block = False
-            continue
-        if stripped.startswith("require ") and "(" not in stripped:
-            stripped = stripped[len("require ") :]
-        elif not in_block:
-            continue
-        match = _GO_REQUIRE.match(stripped)
-        if match:
-            out.append(
-                Package(match.group("name"), match.group("version"), "Go", path.name)
+    requires: list[tuple[str, str]] = []
+    replacements: list[tuple[str, str | None, str, str | None, bool]] = []
+    excludes: set[tuple[str, str]] = set()
+
+    for directive, body in _go_directives(text):
+        if directive == "require":
+            match = _GO_REQUIRE.match(body)
+            if match:
+                requires.append((match.group("name"), match.group("version")))
+        elif directive == "exclude":
+            match = _GO_REQUIRE.match(body)
+            if match:
+                excludes.add((match.group("name"), match.group("version")))
+        elif "=>" in body:
+            old, new = body.split("=>", 1)
+            old_parts = old.split()
+            new_parts = new.split()
+            if not old_parts or not new_parts:
+                continue
+            old_name = old_parts[0]
+            old_version = old_parts[1] if len(old_parts) > 1 else None
+            if old_version and old_version.startswith("v"):
+                # Match the version form captured from require lines.
+                old_version = old_version[1:]
+            new_name = new_parts[0]
+            new_version = new_parts[1] if len(new_parts) > 1 else None
+            if new_version and new_version.startswith("v"):
+                # Package versions are stored without the leading "v", same as
+                # require lines, so OSV gets one consistent form.
+                new_version = new_version[1:]
+            # No version on the right-hand side means a local directory
+            # replacement; its version is whatever is checked out locally.
+            local = new_version is None
+            replacements.append(
+                (old_name, old_version, new_name, new_version, local)
             )
+
+    out: list[Package] = []
+    seen: set[tuple[str, str]] = set()
+    for name, version in requires:
+        if (name, version) in excludes:
+            continue
+        replacement = next(
+            (
+                rule
+                for rule in reversed(replacements)
+                if rule[0] == name
+                and (rule[1] is None or rule[1] == version)
+            ),
+            None,
+        )
+        if replacement is not None:
+            _, _, replacement_name, replacement_version, local = replacement
+            if local:
+                continue
+            name = replacement_name
+            version = replacement_version or version
+        key = (name, version)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(Package(name, version, "Go", path.name))
     return out
 
 
@@ -353,39 +443,190 @@ def discover_packages(root: Path, max_packages: int = MAX_PACKAGES) -> list[Pack
 # --- OSV lookup -----------------------------------------------------------
 
 
+_SEVERITY_LABELS = {
+    "CRITICAL": "Critical",
+    "HIGH": "High",
+    "MODERATE": "Medium",
+    "MEDIUM": "Medium",
+    "LOW": "Low",
+}
+
+
+def _round_up(value: float) -> float:
+    """CVSS v3's round-up rule: smallest one-decimal number >= value."""
+    scaled = int(value * 100000 + 0.5)
+    if scaled % 10000 == 0:
+        return scaled / 100000.0
+    return (scaled // 10000 + 1) / 10.0
+
+
+def _vector_metrics(score: str) -> dict[str, str]:
+    parts = score.strip().split("/")
+    if parts and parts[0].upper().startswith("CVSS:"):
+        parts = parts[1:]
+    metrics: dict[str, str] = {}
+    for part in parts:
+        if ":" not in part:
+            continue
+        name, value = part.split(":", 1)
+        metrics[name.strip().upper()] = value.strip().upper()
+    return metrics
+
+
+def _cvss3_base_score(score: str) -> float | None:
+    """Compute a CVSS v3.x base score from its vector.
+
+    OSV stores the vector, not the numeric score, so extracting the last
+    decimal in the string (the old behaviour) never worked for real records.
+    """
+    metrics = _vector_metrics(score)
+    scope_changed = metrics.get("S") == "C"
+    av = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2}.get(metrics.get("AV", ""))
+    ac = {"L": 0.77, "H": 0.44}.get(metrics.get("AC", ""))
+    ui = {"N": 0.85, "R": 0.62}.get(metrics.get("UI", ""))
+    pr = (
+        {"N": 0.85, "L": 0.68, "H": 0.5}
+        if scope_changed
+        else {"N": 0.85, "L": 0.62, "H": 0.27}
+    ).get(metrics.get("PR", ""))
+    cia = {"H": 0.56, "L": 0.22, "N": 0.0}
+    confidentiality = cia.get(metrics.get("C", ""))
+    integrity = cia.get(metrics.get("I", ""))
+    availability = cia.get(metrics.get("A", ""))
+    if metrics.get("S") not in ("U", "C") or None in (
+        av,
+        ac,
+        pr,
+        ui,
+        confidentiality,
+        integrity,
+        availability,
+    ):
+        return None
+
+    isc_base = 1 - (
+        (1 - confidentiality) * (1 - integrity) * (1 - availability)
+    )
+    if scope_changed:
+        impact = 7.52 * (isc_base - 0.029) - 3.25 * (isc_base - 0.02) ** 15
+    else:
+        impact = 6.42 * isc_base
+    exploitability = 8.22 * av * ac * pr * ui
+    if impact <= 0:
+        return 0.0
+    if scope_changed:
+        return _round_up(min(1.08 * (impact + exploitability), 10))
+    return _round_up(min(impact + exploitability, 10))
+
+
+def _cvss2_base_score(score: str) -> float | None:
+    """Compute a CVSS v2 base score for advisories that still use it."""
+    metrics = _vector_metrics(score)
+    av = {"L": 0.395, "A": 0.646, "N": 1.0}.get(metrics.get("AV", ""))
+    ac = {"H": 0.35, "M": 0.61, "L": 0.71}.get(metrics.get("AC", ""))
+    authentication = {"M": 0.45, "S": 0.56, "N": 0.704}.get(
+        metrics.get("AU", "")
+    )
+    cia = {"N": 0.0, "P": 0.275, "C": 0.66}
+    confidentiality = cia.get(metrics.get("C", ""))
+    integrity = cia.get(metrics.get("I", ""))
+    availability = cia.get(metrics.get("A", ""))
+    if None in (
+        av,
+        ac,
+        authentication,
+        confidentiality,
+        integrity,
+        availability,
+    ):
+        return None
+
+    impact = 10.41 * (
+        1 - (1 - confidentiality) * (1 - integrity) * (1 - availability)
+    )
+    exploitability = 20 * av * ac * authentication
+    f_impact = 0.0 if impact == 0 else 1.176
+    base = ((0.6 * impact) + (0.4 * exploitability) - 1.5) * f_impact
+    # CVSS v2 rounds to the nearest tenth rather than rounding up.
+    return max(0.0, min(10.0, int(base * 10 + 0.5) / 10))
+
+
+def _cvss_base_score(entry: dict) -> float | None:
+    score = entry.get("score")
+    if isinstance(score, (int, float)) and not isinstance(score, bool):
+        value = float(score)
+        return value if 0.0 <= value <= 10.0 else None
+    if not isinstance(score, str) or not score.strip():
+        return None
+    text = score.strip()
+    try:
+        value = float(text)
+    except ValueError:
+        value = None
+    if value is not None:
+        return value if 0.0 <= value <= 10.0 else None
+
+    upper = text.upper()
+    cvss_type = str(entry.get("type") or "").upper()
+    if "CVSS_V4" in cvss_type or upper.startswith("CVSS:4"):
+        # v4's macrovector scoring table is substantially larger; leave it
+        # unscored here and let the label/default path handle it.
+        return None
+    if "CVSS_V2" in cvss_type or "AU:" in upper:
+        return _cvss2_base_score(text)
+    if (
+        "CVSS_V3" in cvss_type
+        or upper.startswith("CVSS:3")
+        or "AV:" in upper
+    ):
+        return _cvss3_base_score(text)
+    return None
+
+
+def _score_to_severity(value: float) -> str:
+    if value >= 9.0:
+        return "Critical"
+    if value >= 7.0:
+        return "High"
+    if value >= 4.0:
+        return "Medium"
+    return "Low"
+
+
+def _label_severity(vuln: dict) -> str | None:
+    for source in (vuln, *(vuln.get("affected") or [])):
+        if not isinstance(source, dict):
+            continue
+        for key in ("database_specific", "ecosystem_specific"):
+            details = source.get(key)
+            if not isinstance(details, dict):
+                continue
+            label = details.get("severity")
+            if isinstance(label, str):
+                mapped = _SEVERITY_LABELS.get(label.strip().upper())
+                if mapped:
+                    return mapped
+    return None
+
+
 def _severity_from_osv(vuln: dict) -> str:
     """Map an OSV record onto the dashboard's four buckets.
 
-    OSV exposes severity as a CVSS vector/score in ``severity`` and sometimes
-    as a database-specific label in ``database_specific.severity``. Prefer the
-    label, fall back to the CVSS base score, and default to High: an advisory
-    with no scoring is not something to quietly downgrade.
+    OSV exposes severity as a database-specific label and/or a CVSS vector.
+    Prefer the label, then compute the CVSS base score from the vector, and
+    default to High: an advisory with no usable scoring is not something to
+    quietly downgrade.
     """
-    label = (vuln.get("database_specific") or {}).get("severity")
-    if isinstance(label, str):
-        mapping = {
-            "CRITICAL": "Critical",
-            "HIGH": "High",
-            "MODERATE": "Medium",
-            "MEDIUM": "Medium",
-            "LOW": "Low",
-        }
-        if label.upper() in mapping:
-            return mapping[label.upper()]
+    label = _label_severity(vuln)
+    if label:
+        return label
 
     for entry in vuln.get("severity") or []:
-        score = entry.get("score") or ""
-        # CVSS v3/v4 vectors carry the base score after the prefix.
-        match = re.search(r"(\d+\.\d+)$", score)
-        if match:
-            value = float(match.group(1))
-            if value >= 9.0:
-                return "Critical"
-            if value >= 7.0:
-                return "High"
-            if value >= 4.0:
-                return "Medium"
-            return "Low"
+        if not isinstance(entry, dict):
+            continue
+        value = _cvss_base_score(entry)
+        if value is not None:
+            return _score_to_severity(value)
     return "High"
 
 
@@ -404,7 +645,7 @@ def _fixed_versions(vuln: dict, package: Package) -> list[str]:
     return out
 
 
-def _fetch_vuln_detail(vuln_id: str, timeout: int = REQUEST_TIMEOUT) -> dict:
+def _fetch_vuln_detail(vuln_id: str, timeout: float = DETAIL_TIMEOUT) -> dict:
     """Fetch one advisory's full record (severity, summary, fixed versions)."""
     request = urllib.request.Request(
         OSV_VULN_URL.format(vuln_id=vuln_id), method="GET"
@@ -432,9 +673,11 @@ def query_osv(packages: list[Package], timeout: int = REQUEST_TIMEOUT) -> list[D
     with urllib.request.urlopen(request, timeout=timeout) as response:
         payload = json.loads(response.read().decode("utf-8"))
 
-    # Hydrate each distinct advisory once. A failed detail fetch degrades that
-    # one finding to the batch stub rather than losing the whole scan.
+    # Hydrate each distinct advisory once, within an overall wall-clock budget.
+    # A failed or skipped detail fetch degrades that one finding to the batch
+    # stub rather than losing the whole scan or holding the slot indefinitely.
     detail_cache: dict[str, dict] = {}
+    deadline = time.monotonic() + HYDRATION_BUDGET_SECONDS
     for result in payload.get("results") or []:
         for stub in (result or {}).get("vulns") or []:
             vuln_id = stub.get("id")
@@ -442,8 +685,13 @@ def query_osv(packages: list[Package], timeout: int = REQUEST_TIMEOUT) -> list[D
                 continue
             if len(detail_cache) >= MAX_HYDRATIONS:
                 break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                detail_cache[vuln_id] = _fetch_vuln_detail(vuln_id, timeout=timeout)
+                detail_cache[vuln_id] = _fetch_vuln_detail(
+                    vuln_id, timeout=max(1, min(DETAIL_TIMEOUT, remaining))
+                )
             except (urllib.error.URLError, OSError, json.JSONDecodeError, TimeoutError):
                 detail_cache[vuln_id] = stub
 
