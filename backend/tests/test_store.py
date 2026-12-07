@@ -163,3 +163,79 @@ def test_fingerprint_ignores_path_order_and_content(db):
         ["b/c.py", "a.py"]
     )
     assert db.fingerprint_of(["a.py"]) != db.fingerprint_of(["a.py", "b.py"])
+
+
+def test_get_scan_normalizes_payloads_from_older_releases(db):
+    """History rows can predate fields the current dashboard requires."""
+    legacy = {
+        "scan_id": "legacy",
+        "total_findings": 1,
+        "severity_counts": {"High": 1},
+        # Very old rows stored a flat list instead of OWASP groups.
+        "findings": [
+            {
+                "rule_id": "rule.a",
+                "file": "app.py",
+                "start_line": 3,
+                "message": "flagged",
+                "severity": "ERROR",
+                "code_snippet": "x = 1",
+                "owasp_category": "A03:2021-Injection",
+                "remediation": {
+                    "references": [{"title": "Advisory", "url": "https://example.test/a"}]
+                },
+            }
+        ],
+        "errors": "not-a-list",
+    }
+    db.save_scan(
+        scan_id="legacy",
+        label="repo.zip",
+        ruleset="r",
+        fingerprint="fp",
+        payload=legacy,
+    )
+
+    payload = db.get_scan("legacy")["payload"]
+    assert payload["total_findings"] == 1
+    assert payload["severity_counts"] == {
+        "Critical": 0,
+        "High": 1,
+        "Medium": 0,
+        "Low": 0,
+    }
+    assert payload["errors"] == []
+    finding = payload["groups"][0]["findings"][0]
+    assert finding["severity"] == "High"
+    assert finding["related_rules"] == []
+    assert finding["suggested_fix"] is None
+    assert finding["remediation"]["steps"] == []
+    assert finding["remediation"]["references"] == [
+        {"title": "Advisory", "url": "https://example.test/a"}
+    ]
+
+
+def test_latest_for_skips_rows_with_undecodable_payloads(db):
+    db.save_scan(
+        scan_id="good",
+        label="repo",
+        ruleset="r",
+        fingerprint="fp",
+        payload=make_payload("good", ("rule.a", "app.py", 3, "x = 1")),
+        created_at=100.0,
+    )
+    connection = db._connect()
+    try:
+        connection.execute(
+            "INSERT INTO scans (scan_id, label, ruleset, fingerprint, created_at,"
+            " total_findings, severity_counts, new_findings, fixed_findings, payload)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("bad", "repo", "r", "fp", 200.0, 0, "{}", 0, 0, "{not json"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    latest = db.latest_for("fp")
+    assert latest is not None
+    assert latest["scan_id"] == "good"

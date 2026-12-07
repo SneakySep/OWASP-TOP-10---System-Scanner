@@ -118,6 +118,33 @@ def test_parses_go_mod(tmp_path) -> None:
     ]
 
 
+def test_go_mod_applies_excludes_and_replacements(tmp_path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module example.com/app\n"
+        "\n"
+        "go 1.22\n"
+        "\n"
+        "require (\n"
+        "\tgithub.com/old/pkg v1.0.0\n"
+        "\tgithub.com/keep/pkg v1.2.3 // indirect\n"
+        ")\n"
+        "\n"
+        "require github.com/single/pkg v0.5.0\n"
+        "\n"
+        "exclude github.com/old/pkg v1.0.0\n"
+        "\n"
+        "replace github.com/keep/pkg v1.2.3 => github.com/fork/pkg v1.2.4\n"
+        "replace github.com/single/pkg => ../single\n",
+        encoding="utf-8",
+    )
+    packages = _parse_go_mod(tmp_path / "go.mod")
+    # The excluded module is not queried, the replaced module is queried under
+    # its fork/version, and a local replacement has no published version.
+    assert [(p.name, p.version) for p in packages] == [
+        ("github.com/fork/pkg", "1.2.4")
+    ]
+
+
 def test_discover_skips_node_modules(tmp_path) -> None:
     (tmp_path / "node_modules" / "dep").mkdir(parents=True)
     (tmp_path / "node_modules" / "dep" / "package-lock.json").write_text(
@@ -163,6 +190,51 @@ def test_severity_falls_back_to_cvss_score() -> None:
     assert _severity_from_osv({"severity": [{"score": "7.5"}]}) == "High"
     assert _severity_from_osv({"severity": [{"score": "5.0"}]}) == "Medium"
     assert _severity_from_osv({"severity": [{"score": "2.0"}]}) == "Low"
+
+
+def test_severity_computes_a_real_cvss_v3_vector() -> None:
+    """OSV sends the vector, usually without a trailing numeric score."""
+    advisory = {
+        "severity": [
+            {
+                "type": "CVSS_V3",
+                "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            }
+        ]
+    }
+    assert _severity_from_osv(advisory) == "Critical"
+
+
+def test_severity_handles_scope_changed_cvss_v3_vectors() -> None:
+    advisory = {
+        "severity": [
+            {
+                "type": "CVSS_V3",
+                "score": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
+            }
+        ]
+    }
+    assert _severity_from_osv(advisory) == "Critical"
+
+
+def test_severity_handles_cvss_v2_vectors() -> None:
+    advisory = {
+        "severity": [{"type": "CVSS_V2", "score": "AV:N/AC:L/Au:N/C:P/I:P/A:P"}]
+    }
+    assert _severity_from_osv(advisory) == "High"
+
+
+def test_severity_reads_labels_from_affected_records() -> None:
+    advisory = {
+        "affected": [{"database_specific": {"severity": "MODERATE"}}],
+        "severity": [
+            {
+                "type": "CVSS_V3",
+                "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+            }
+        ],
+    }
+    assert _severity_from_osv(advisory) == "Medium"
 
 
 def test_unscored_advisory_defaults_to_high() -> None:

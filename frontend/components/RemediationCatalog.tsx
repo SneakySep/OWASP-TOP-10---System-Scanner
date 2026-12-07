@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { BookOpen, ChevronDown, ExternalLink, RefreshCw, Search, X } from "lucide-react";
-import { apiUrl } from "@/lib/api";
+import { apiHeaders, apiUrl } from "@/lib/api";
 
 type Reference = { title: string; url: string };
 
@@ -24,7 +24,9 @@ export default function RemediationCatalog() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl("/api/remediation"));
+      const res = await fetch(apiUrl("/api/remediation"), {
+        headers: apiHeaders(),
+      });
       if (!res.ok) {
         throw new Error(
           res.status === 404

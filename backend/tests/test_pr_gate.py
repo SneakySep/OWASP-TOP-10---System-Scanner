@@ -194,3 +194,17 @@ def test_cli_returns_2_on_bad_threshold(tmp_path) -> None:
     report = tmp_path / "scan.json"
     report.write_text(json.dumps(payload([])), encoding="utf-8")
     assert main([str(report), "--fail-on", "nonsense"]) == 2
+
+
+def test_malformed_legacy_payload_does_not_crash() -> None:
+    result = evaluate(
+        {
+            "total_findings": 2,
+            "groups": {"not": "a list"},
+            "baseline": {"counts": [], "new": "not a list"},
+        }
+    )
+    assert result.passed
+    assert result.new_findings == []
+    # A baseline value from an older shape must not be mistaken for a dict.
+    assert evaluate({"groups": [], "baseline": "old"}).passed

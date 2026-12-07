@@ -14,10 +14,12 @@ import {
   DEFAULT_RULESET,
   RULESETS,
   getApiBase,
+  getApiKey,
   getRuleset,
   isValidApiBase,
   normalizeApiBase,
   setApiBase,
+  setApiKey,
   setRuleset,
 } from "@/lib/api";
 
@@ -29,15 +31,17 @@ type TestState =
 
 export default function SettingsPanel() {
   const [apiBase, setApiBaseInput] = useState(DEFAULT_API_BASE);
+  const [apiKey, setApiKeyInput] = useState("");
   const [ruleset, setRulesetInput] = useState<string>(DEFAULT_RULESET);
   const [hydrated, setHydrated] = useState(false);
   const [test, setTest] = useState<TestState>({ status: "idle" });
   const [error, setError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<number | null>(null);
 
-  // Settings live in localStorage, so read them after mount.
+  // Settings live in browser storage, so read them after mount.
   useEffect(() => {
     setApiBaseInput(getApiBase());
+    setApiKeyInput(getApiKey());
     setRulesetInput(getRuleset());
     setHydrated(true);
   }, []);
@@ -58,20 +62,26 @@ export default function SettingsPanel() {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const res = await fetch(`${base}/api/health`, {
+      // Use an authenticated endpoint, not /api/health (which is exempt), so
+      // this actually verifies a configured API key.
+      const res = await fetch(`${base}/api/scans?limit=1`, {
         signal: controller.signal,
+        headers: apiKey.trim() ? { "X-API-Key": apiKey.trim() } : undefined,
       });
+      if (res.status === 401) throw new Error("invalid-api-key");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json().catch(() => ({}));
-      if (data?.status !== "ok") throw new Error("Unexpected response");
+      await res.json().catch(() => ({}));
       setTest({
         status: "ok",
-        message: "Connected — /api/health returned ok.",
+        message: "Connected — the backend accepted the request.",
       });
-    } catch {
+    } catch (e) {
+      const invalidKey = e instanceof Error && e.message === "invalid-api-key";
       setTest({
         status: "error",
-        message: `Could not reach ${base}. Is the backend running, and does it allow this origin?`,
+        message: invalidKey
+          ? "The backend rejected the API key (401). Check the key and try again."
+          : `Could not reach ${base}. Is the backend running, and does it allow this origin?`,
       });
     } finally {
       window.clearTimeout(timer);
@@ -86,14 +96,17 @@ export default function SettingsPanel() {
     }
     setError(null);
     setApiBase(base);
+    setApiKey(apiKey);
     setRuleset(ruleset);
     setSavedAt(Date.now());
   };
 
   const reset = () => {
     setApiBase(null);
+    setApiKey(null);
     setRuleset(null);
     setApiBaseInput(DEFAULT_API_BASE);
+    setApiKeyInput("");
     setRulesetInput(DEFAULT_RULESET);
     setTest({ status: "idle" });
     setError(null);
@@ -152,11 +165,15 @@ export default function SettingsPanel() {
             </button>
           </div>
           <p id="api-base-help" className="mt-1.5 text-xs text-muted">
-            Absolute http(s) URL, no trailing slash. Use{" "}
+            Absolute http(s) URL, no trailing slash. From a host browser use
+            the published port, e.g.{" "}
             <code className="rounded bg-faint px-1 py-0.5 ring-1 ring-ink/15">
+              http://localhost:8000
+            </code>
+            ; <code className="rounded bg-faint px-1 py-0.5 ring-1 ring-ink/15">
               http://backend:8000
             </code>{" "}
-            from inside the container network.
+            only resolves inside the Docker network.
           </p>
           {error && (
             <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-400">
@@ -175,6 +192,35 @@ export default function SettingsPanel() {
               </p>
             )}
           </div>
+        </div>
+
+        <div className="mt-4">
+          <label
+            htmlFor="api-key"
+            className="block text-sm font-medium text-ink"
+          >
+            API key{" "}
+            <span className="font-normal text-muted">(optional)</span>
+          </label>
+          <input
+            id="api-key"
+            type="password"
+            value={apiKey}
+            disabled={!hydrated}
+            onChange={(e) => {
+              setApiKeyInput(e.target.value);
+              setTest({ status: "idle" });
+            }}
+            autoComplete="off"
+            spellCheck={false}
+            aria-describedby="api-key-help"
+            placeholder="Only needed when SAST_API_KEY is set"
+            className="mt-1.5 w-full rounded-lg border border-ink/40 bg-surface px-3 py-2 font-mono text-sm text-ink placeholder:text-muted focus:border-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-ink focus-visible:ring-offset-2 focus-visible:ring-offset-bg"
+          />
+          <p id="api-key-help" className="mt-1.5 text-xs text-muted">
+            Sent as <code className="rounded bg-faint px-1 py-0.5 ring-1 ring-ink/15">X-API-Key</code>{" "}
+            on every request. Kept in this tab only and cleared when it closes.
+          </p>
         </div>
       </section>
 

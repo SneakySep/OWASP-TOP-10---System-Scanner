@@ -124,6 +124,161 @@ def test_normalize_rel_path_keeps_dotfiles():
 
 
 # ---------------------------------------------------------------------------
+# Scan pipeline without the Semgrep binary
+# ---------------------------------------------------------------------------
+
+
+def test_scan_only_reads_files_with_findings(client, monkeypatch) -> None:
+    """The autofix pass must not materialise an entire repository in memory."""
+    source = "\n".join(
+        [
+            "def get_user():",
+            "    user_id = request.args.get('id')",
+            "    conn = sqlite3.connect(DATABASE)",
+            '    query = "SELECT * FROM users WHERE id = \'" + user_id + "\'"',
+            "    cursor.execute(query)",
+        ]
+    ) + "\n"
+    raw = {
+        "results": [
+            {
+                "check_id": (
+                    "python.flask.security.injection.tainted-sql-string"
+                    ".tainted-sql-string"
+                ),
+                "path": "app.py",
+                "start": {"line": 4},
+                "end": {"line": 4},
+                "extra": {
+                    "message": "User input in a SQL query.",
+                    "severity": "ERROR",
+                    "lines": "query = ...",
+                },
+            }
+        ],
+        "errors": [],
+    }
+    seen: dict[str, set[str] | None] = {}
+    original = main.collect_file_lines
+
+    def spy(root, only=None):
+        seen["only"] = only
+        return original(root, only=only)
+
+    monkeypatch.setattr(main, "run_semgrep", lambda *_a, **_k: raw)
+    monkeypatch.setattr(main.sca, "scan_dependencies", lambda *_a, **_k: ([], {}))
+    monkeypatch.setattr(main, "collect_file_lines", spy)
+
+    response = post_zip(
+        client,
+        zip_of({"app.py": source.encode(), "unrelated.py": b"value = 1\n"}),
+    )
+    assert response.status_code == 200
+    finding = response.json()["groups"][0]["findings"][0]
+    assert finding["file"] == "app.py"
+    assert finding["suggested_fix"]["confidence"] == "high"
+    assert seen["only"] == {"app.py"}
+
+
+def test_explicit_target_keeps_the_baseline_when_files_change(client, monkeypatch):
+    """CI's target id must not reset just because a PR added or deleted a file."""
+    monkeypatch.setattr(
+        main, "run_semgrep", lambda *_a, **_k: {"results": [], "errors": []}
+    )
+    monkeypatch.setattr(main.sca, "scan_dependencies", lambda *_a, **_k: ([], {}))
+
+    def scan(files: dict[str, bytes], name: str):
+        return client.post(
+            "/api/scan",
+            files={"file": (name, zip_of(files), "application/zip")},
+            data={"ruleset": RULESET, "target": "org/repo"},
+        )
+
+    first = scan({"a.py": b"x = 1\n"}, "first.zip")
+    second = scan({"a.py": b"x = 1\n", "b.py": b"y = 2\n"}, "second.zip")
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert first.json().get("baseline") is None
+    assert second.json()["baseline"]["previous_scan_id"] == first.json()["scan_id"]
+
+
+def test_fix_merges_two_import_insertions_at_the_same_anchor(client, monkeypatch):
+    """Two fixers adding imports after the same block must both survive."""
+    source = "\n".join(
+        [
+            "import hashlib",
+            "",
+            "def hash_password(password):",
+            "    return hashlib.md5(password.encode()).hexdigest()",
+            "",
+            "def ping(host):",
+            '    subprocess.run("ping -c 1 " + host, shell=True)',
+        ]
+    ) + "\n"
+    raw = {
+        "results": [
+            {
+                "check_id": (
+                    "python.lang.security.insecure-hash-algorithms-md5"
+                    ".insecure-hash-algorithm-md5"
+                ),
+                "path": "app.py",
+                "start": {"line": 4},
+                "end": {"line": 4},
+                "extra": {
+                    "message": "Weak password hash.",
+                    "severity": "ERROR",
+                    "lines": "    return hashlib.md5(password.encode()).hexdigest()",
+                },
+            },
+            {
+                "check_id": (
+                    "python.flask.security.injection.subprocess-injection"
+                    ".subprocess-injection"
+                ),
+                "path": "app.py",
+                "start": {"line": 7},
+                "end": {"line": 7},
+                "extra": {
+                    "message": "Command injection.",
+                    "severity": "ERROR",
+                    "lines": '    subprocess.run("ping -c 1 " + host, shell=True)',
+                },
+            },
+        ],
+        "errors": [],
+    }
+    monkeypatch.setattr(main, "run_semgrep", lambda *_a, **_k: raw)
+    monkeypatch.setattr(main.sca, "scan_dependencies", lambda *_a, **_k: ([], {}))
+
+    response = client.post(
+        "/api/fix",
+        files={
+            "file": (
+                "upload.zip",
+                zip_of({"app.py": source.encode()}),
+                "application/zip",
+            )
+        },
+        data={"ruleset": RULESET},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["x-fixes-applied"] == "2"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        patched = archive.read("app.py").decode()
+        report = json.loads(archive.read("_FIX_REPORT.json"))
+
+    assert report["unfixed"] == []
+    assert "import os" in patched
+    assert "import shlex" in patched
+    assert "pbkdf2_hmac" in patched
+    assert "shlex.split" in patched
+    compile(patched, "app.py", "exec")  # both imports plus the patched code parse
+
+
+# ---------------------------------------------------------------------------
 # Fixture integration (requires semgrep)
 # ---------------------------------------------------------------------------
 

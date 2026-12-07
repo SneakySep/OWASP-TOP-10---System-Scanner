@@ -1,0 +1,10 @@
+# Store line endings as LF everywhere so a Windows checkout and a Linux CI
+# runner do not rewrite every file. Without this, `core.autocrlf` makes each
+# edit show "LF will be replaced by CRLF" churn and can corrupt sources that
+# are line-ending sensitive.
+* text=auto eol=lf
+
+# Archives are binary; never line-normalize them.
+*.zip binary
+*.png binary
+*.ico binary

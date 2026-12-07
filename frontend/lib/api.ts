@@ -13,6 +13,7 @@ export const DEFAULT_API_BASE =
 
 const API_BASE_KEY = "sast:api-base";
 const RULESET_KEY = "sast:ruleset";
+const API_KEY_KEY = "sast:api-key";
 
 /** Keep in sync with ALLOWED_RULESETS in backend/main.py. */
 export const RULESETS = [
@@ -46,6 +47,29 @@ function write(key: string, value: string | null): void {
     else window.localStorage.removeItem(key);
   } catch {
     // Private mode or a full quota — the default still applies.
+  }
+}
+
+/**
+ * The API key is deliberately kept in sessionStorage, not localStorage: it is
+ * a credential and does not need to survive closing the tab.
+ */
+function readSession(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeSession(key: string, value: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (value) window.sessionStorage.setItem(key, value);
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Storage can be unavailable; the API key simply is not sent.
   }
 }
 
@@ -89,6 +113,26 @@ export function setRuleset(value: string | null): void {
   write(RULESET_KEY, value && isKnownRuleset(value) ? value : null);
 }
 
+/** The optional backend API key (`SAST_API_KEY`), kept for this tab only. */
+export function getApiKey(): string {
+  return readSession(API_KEY_KEY) ?? "";
+}
+
+export function setApiKey(value: string | null): void {
+  writeSession(API_KEY_KEY, value ? value.trim() : null);
+}
+
+/**
+ * Headers for every backend request. Centralised so a key configured in
+ * Settings is sent by scans, history, reports and remediation alike.
+ */
+export function apiHeaders(extra?: HeadersInit): Headers {
+  const headers = new Headers(extra);
+  const key = getApiKey();
+  if (key) headers.set("X-API-Key", key);
+  return headers;
+}
+
 /** Metadata for one stored scan, as returned by `GET /api/scans`. */
 export type ScanSummary = {
   scan_id: string;
@@ -111,7 +155,13 @@ export type ScanDetail = ScanSummary & {
 
 /** Server-side scan history, newest first. */
 export async function fetchScans(signal?: AbortSignal): Promise<ScanSummary[]> {
-  const res = await fetch(apiUrl("/api/scans"), { signal });
+  const res = await fetch(apiUrl("/api/scans"), {
+    signal,
+    headers: apiHeaders(),
+  });
+  if (res.status === 401) {
+    throw new Error("The backend requires an API key — add it in Settings.");
+  }
   if (!res.ok) throw new Error(`History request failed (HTTP ${res.status}).`);
   const data = (await res.json()) as { scans?: ScanSummary[] };
   return data.scans ?? [];
@@ -124,8 +174,12 @@ export async function fetchScan(
 ): Promise<ScanDetail> {
   const res = await fetch(apiUrl(`/api/scans/${encodeURIComponent(id)}`), {
     signal,
+    headers: apiHeaders(),
   });
   if (res.status === 404) throw new Error("That report is no longer stored.");
+  if (res.status === 401) {
+    throw new Error("The backend requires an API key — add it in Settings.");
+  }
   if (!res.ok) throw new Error(`Report request failed (HTTP ${res.status}).`);
   return (await res.json()) as ScanDetail;
 }

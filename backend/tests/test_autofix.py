@@ -4,6 +4,8 @@ Each fixture mirrors the exact source shape the corresponding Semgrep rule
 flags, so a fixer regression fails here without needing the semgrep binary.
 """
 
+import ast
+
 from autofix import (
     CONFIDENCE_HIGH,
     CONFIDENCE_MEDIUM,
@@ -78,6 +80,71 @@ def test_import_insertion_is_idempotent():
 
     assert fix is not None
     assert patched(lines, fix).count("import shlex") == 1
+
+
+def test_import_is_added_after_a_multiline_import_block():
+    lines = [
+        "from typing import (",
+        "    Any,",
+        ")",
+        "",
+        'subprocess.run("ls", shell=True)',
+    ]
+    fix = compute_suggested_fix(SUBPROCESS_RULE, "", 5, 5, lines)
+
+    assert fix is not None
+    result = patched(lines, fix)
+    assert ")\nimport shlex\n" in result
+    ast.parse(result)  # the new import must not split the parenthesised block
+
+
+def test_import_is_added_when_the_file_has_no_imports():
+    lines = ['subprocess.run("ls", shell=True)']
+    fix = compute_suggested_fix(SUBPROCESS_RULE, "", 1, 1, lines)
+
+    assert fix is not None
+    result = patched(lines, fix)
+    assert result.startswith("import shlex\n")
+    ast.parse(result)
+
+
+def test_import_below_the_call_is_not_assumed_to_be_available():
+    lines = ['subprocess.run("ls", shell=True)', "", "import shlex"]
+    fix = compute_suggested_fix(SUBPROCESS_RULE, "", 1, 1, lines)
+
+    assert fix is not None
+    result = patched(lines, fix)
+    assert result.startswith("import shlex\n")
+    ast.parse(result)
+
+
+def test_import_goes_after_a_module_docstring():
+    lines = ['"""Tool."""', "", 'subprocess.run("ls", shell=True)']
+    fix = compute_suggested_fix(SUBPROCESS_RULE, "", 3, 3, lines)
+
+    assert fix is not None
+    result = patched(lines, fix)
+    assert result.startswith('"""Tool."""\nimport shlex\n')
+    ast.parse(result)
+
+
+def test_weak_hash_fix_adds_missing_os_import():
+    lines = [
+        "def hash_password(password):",
+        "    return hashlib.md5(password.encode()).hexdigest()",
+    ]
+    fix = compute_suggested_fix(MD5_RULE, "", 2, 2, lines)
+
+    assert fix is not None
+    result = patched(lines, fix)
+    assert result.startswith("import os\n")
+    ast.parse(result)
+
+
+def test_import_fix_declines_when_the_file_does_not_parse():
+    """A bad insertion point is worse than no suggestion."""
+    lines = ['subprocess.run("ls", shell=True)', "def broken(:"]
+    assert compute_suggested_fix(SUBPROCESS_RULE, "", 1, 1, lines) is None
 
 
 def test_md5_password_hash_becomes_pbkdf2():

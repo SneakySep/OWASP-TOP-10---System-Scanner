@@ -98,6 +98,160 @@ export type ScanPayload = {
   } | null;
 };
 
+/**
+ * Reports persist in SQLite and can outlive the frontend release that wrote
+ * them. A missing field in an older payload must degrade to a safe default,
+ * not throw while React renders `undefined.length`.
+ */
+function normalizeRemediation(value: unknown, fallbackTitle: string): Remediation {
+  const raw =
+    value && typeof value === "object"
+      ? (value as Partial<Remediation>)
+      : ({} as Partial<Remediation>);
+  const references: (Reference | string)[] = [];
+  if (Array.isArray(raw.references)) {
+    for (const reference of raw.references) {
+      if (typeof reference === "string" && reference.trim()) {
+        references.push(reference);
+      } else if (
+        reference &&
+        typeof reference === "object" &&
+        typeof reference.title === "string"
+      ) {
+        references.push(
+          typeof reference.url === "string" && reference.url
+            ? { title: reference.title, url: reference.url }
+            : { title: reference.title }
+        );
+      }
+    }
+  }
+  return {
+    title:
+      typeof raw.title === "string" && raw.title ? raw.title : fallbackTitle,
+    summary: typeof raw.summary === "string" ? raw.summary : "",
+    steps: Array.isArray(raw.steps)
+      ? raw.steps.filter(
+          (step): step is string =>
+            typeof step === "string" && step.trim().length > 0
+        )
+      : [],
+    references,
+  };
+}
+
+function normalizeSuggestedFix(value: unknown): SuggestedFix | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Partial<SuggestedFix>;
+  if (typeof raw.patched_code !== "string" || !raw.patched_code) return null;
+  return {
+    patched_code: raw.patched_code,
+    explanation: typeof raw.explanation === "string" ? raw.explanation : "",
+    confidence: raw.confidence === "high" ? "high" : "medium",
+  };
+}
+
+function normalizeFinding(value: unknown, category: string): Finding | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Partial<Finding>;
+  const severity: Finding["severity"] =
+    raw.severity === "Critical" ||
+    raw.severity === "High" ||
+    raw.severity === "Medium" ||
+    raw.severity === "Low"
+      ? raw.severity
+      : "Low";
+  const start =
+    typeof raw.start_line === "number" && raw.start_line > 0
+      ? raw.start_line
+      : 1;
+  const end =
+    typeof raw.end_line === "number" && raw.end_line >= start
+      ? raw.end_line
+      : start;
+  const ruleId =
+    typeof raw.rule_id === "string" && raw.rule_id
+      ? raw.rule_id
+      : "unknown-rule";
+  const file = typeof raw.file === "string" && raw.file ? raw.file : "unknown";
+  return {
+    id:
+      typeof raw.id === "string" && raw.id
+        ? raw.id
+        : `${ruleId}:${file}:${start}`,
+    rule_id: ruleId,
+    message: typeof raw.message === "string" ? raw.message : "",
+    file,
+    start_line: start,
+    end_line: end,
+    code_snippet:
+      typeof raw.code_snippet === "string" ? raw.code_snippet : "",
+    severity,
+    owasp_category:
+      typeof raw.owasp_category === "string" && raw.owasp_category
+        ? raw.owasp_category
+        : category,
+    related_rules: Array.isArray(raw.related_rules)
+      ? raw.related_rules.filter(
+          (rule): rule is string => typeof rule === "string" && !!rule
+        )
+      : [],
+    remediation: normalizeRemediation(raw.remediation, category),
+    suggested_fix: normalizeSuggestedFix(raw.suggested_fix),
+    ...(typeof raw.is_new === "boolean" ? { is_new: raw.is_new } : {}),
+  };
+}
+
+function normalizeGroups(value: unknown): ScanPayload["groups"] {
+  if (!Array.isArray(value)) return [];
+  const groups: ScanPayload["groups"] = [];
+  for (const group of value) {
+    if (!group || typeof group !== "object") continue;
+    const raw = group as Partial<ScanPayload["groups"][number]>;
+    const category =
+      typeof raw.category === "string" && raw.category
+        ? raw.category
+        : "Uncategorized";
+    const findings: Finding[] = [];
+    if (Array.isArray(raw.findings)) {
+      for (const finding of raw.findings) {
+        const normalized = normalizeFinding(finding, category);
+        if (normalized) findings.push(normalized);
+      }
+    }
+    groups.push({
+      category,
+      title: typeof raw.title === "string" && raw.title ? raw.title : category,
+      findings,
+    });
+  }
+  return groups;
+}
+
+const EMPTY_COUNTS: ScanPayload["severity_counts"] = {
+  Critical: 0,
+  High: 0,
+  Medium: 0,
+  Low: 0,
+};
+
+function normalizeBaselineCounts(value: unknown): Baseline["counts"] {
+  const raw =
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : ({} as Record<string, unknown>);
+  const count = (name: keyof Baseline["counts"]) => {
+    const number = Number(raw[name]);
+    return Number.isFinite(number) && number >= 0 ? number : 0;
+  };
+  return {
+    new: count("new"),
+    fixed: count("fixed"),
+    unchanged: count("unchanged"),
+  };
+}
+
+
 // Traffic-light severity system — solid badges on milk white, tinted on dark.
 // Solid fills use 600/700 shades so white text clears WCAG AA at 12px.
 const SEVERITY_STYLES: Record<Finding["severity"], string> = {
@@ -459,7 +613,24 @@ export default function ScanResults({
   fixBusy?: boolean;
   patchBusy?: boolean;
 }) {
-  const counts = payload.severity_counts;
+  const groups = useMemo(() => normalizeGroups(payload.groups), [payload.groups]);
+  const counts = useMemo(() => {
+    const derived = { ...EMPTY_COUNTS };
+    for (const group of groups) {
+      for (const finding of group.findings) derived[finding.severity] += 1;
+    }
+    return derived;
+  }, [groups]);
+  const errors = Array.isArray(payload.errors) ? payload.errors : [];
+  const totalFindings =
+    typeof payload.total_findings === "number" && payload.total_findings >= 0
+      ? payload.total_findings
+      : groups.reduce((sum, group) => sum + group.findings.length, 0);
+  const baseline =
+    payload.baseline && typeof payload.baseline === "object"
+      ? payload.baseline
+      : null;
+  const baselineCounts = normalizeBaselineCounts(baseline?.counts);
   const [severityFilter, setSeverityFilter] = useState<Set<Sev>>(new Set());
   const [query, setQuery] = useState("");
   const [groupBy, setGroupBy] = useState<GroupMode>("category");
@@ -502,7 +673,7 @@ export default function ScanResults({
     };
 
     if (groupBy === "category") {
-      return payload.groups
+      return groups
         .map((group) => ({
           key: group.category,
           title: group.title,
@@ -513,7 +684,7 @@ export default function ScanResults({
     }
 
     const byFile = new Map<string, Finding[]>();
-    for (const group of payload.groups) {
+    for (const group of groups) {
       for (const finding of group.findings) {
         if (!matches(finding)) continue;
         const list = byFile.get(finding.file);
@@ -533,7 +704,7 @@ export default function ScanResults({
             a.start_line - b.start_line
         ),
       }));
-  }, [payload.groups, severityFilter, q, groupBy]);
+  }, [groups, severityFilter, q, groupBy]);
 
   const totalShown = useMemo(
     () => sections.reduce((sum, section) => sum + section.findings.length, 0),
@@ -564,10 +735,10 @@ export default function ScanResults({
 
   const fixable = useMemo(
     () =>
-      payload.groups
+      groups
         .flatMap((group) => group.findings)
         .filter((finding) => finding.suggested_fix !== null),
-    [payload.groups]
+    [groups]
   );
   const highConfidenceFixes = fixable.filter(
     (finding) => finding.suggested_fix?.confidence === "high"
@@ -592,7 +763,7 @@ export default function ScanResults({
       <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
         <div className="col-span-2 rounded-xl border border-ink bg-surface p-4 sm:col-span-1">
           <div className="text-3xl font-bold tabular-nums">
-            {payload.total_findings}
+            {totalFindings}
           </div>
           <div className="text-xs text-muted">Total findings</div>
         </div>
@@ -619,35 +790,40 @@ export default function ScanResults({
         })}
       </div>
 
-      {payload.baseline && (
+      {baseline && (
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-ink bg-surface px-4 py-3 text-sm">
           <span className="font-semibold">Baseline</span>
           <span className="text-muted">
-            vs {new Date(payload.baseline.previous_created_at * 1000).toLocaleString()}
+            vs{" "}
+            {baseline.previous_created_at
+              ? new Date(
+                  baseline.previous_created_at * 1000
+                ).toLocaleString()
+              : "an earlier scan"}
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-ink" />
             <span className="font-semibold tabular-nums">
-              {payload.baseline.counts.new}
+              {baselineCounts.new}
             </span>
             <span className="text-muted">new</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-emerald-500" />
             <span className="font-semibold tabular-nums">
-              {payload.baseline.counts.fixed}
+              {baselineCounts.fixed}
             </span>
             <span className="text-muted">fixed</span>
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-zinc-400" />
             <span className="font-semibold tabular-nums">
-              {payload.baseline.counts.unchanged}
+              {baselineCounts.unchanged}
             </span>
             <span className="text-muted">unchanged</span>
           </span>
           <Link
-            href={`/scan/${payload.baseline.previous_scan_id}`}
+            href={`/scan/${baseline.previous_scan_id}`}
             className="ml-auto inline-flex items-center gap-1 text-xs underline decoration-ink/30 underline-offset-2 transition-colors hover:decoration-ink"
           >
             Previous report <ArrowRight className="h-3 w-3" />
@@ -739,23 +915,23 @@ export default function ScanResults({
 
       {filtersActive && (
         <p className="text-sm text-muted" aria-live="polite">
-          Showing {totalShown} of {payload.total_findings} findings.
+          Showing {totalShown} of {totalFindings} findings.
         </p>
       )}
 
       {/* Backend scan warnings (rules that failed, files skipped) */}
-      {payload.errors.length > 0 && !errorsDismissed && (
+      {errors.length > 0 && !errorsDismissed && (
         <div className="rounded-lg border border-amber-600 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-500/50 dark:bg-amber-950/30 dark:text-amber-300">
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
               <div>
                 <div className="font-semibold">
-                  {payload.errors.length} warning
-                  {payload.errors.length !== 1 ? "s" : ""} during this scan
+                  {errors.length} warning
+                  {errors.length !== 1 ? "s" : ""} during this scan
                 </div>
                 <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
-                  {payload.errors.map((err, i) => (
+                  {errors.map((err, i) => (
                     <li key={i}>{String(err)}</li>
                   ))}
                 </ul>
@@ -838,7 +1014,7 @@ export default function ScanResults({
         </div>
       )}
 
-      {payload.total_findings === 0 && (
+      {totalFindings === 0 && (
         <div className="rounded-xl border border-emerald-600 bg-emerald-50 p-6 text-center text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
           No OWASP Top 10 findings detected. Nice codebase.
         </div>

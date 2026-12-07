@@ -5,6 +5,7 @@ the app for the routes that need no engine.
 """
 
 import threading
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -56,6 +57,30 @@ def test_rate_limiter_window_expiry(monkeypatch) -> None:
         limiter.check("client-a")
     clock["now"] += 11
     limiter.check("client-a")  # window passed, allowed again
+
+
+def test_rate_limiter_sweeps_stale_client_buckets(monkeypatch) -> None:
+    """Idle keys are removed, so spoofed/high-churn clients cannot leak memory."""
+    limiter = RateLimiter(limit=5, window=10)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(guards.time, "monotonic", lambda: clock["now"])
+    limiter._last_sweep = clock["now"]
+    limiter.check("client-a")
+    clock["now"] += 11
+    limiter.check("client-b")
+    assert "client-a" not in limiter._hits
+
+
+def test_client_id_ignores_forwarded_for_without_a_trusted_proxy(monkeypatch) -> None:
+    request = SimpleNamespace(
+        headers={"x-forwarded-for": "203.0.113.9"},
+        client=SimpleNamespace(host="10.0.0.1"),
+    )
+    monkeypatch.setattr(guards, "TRUST_PROXY_HEADERS", False)
+    assert guards.client_id(request) == "10.0.0.1"
+
+    monkeypatch.setattr(guards, "TRUST_PROXY_HEADERS", True)
+    assert guards.client_id(request) == "203.0.113.9"
 
 
 def test_rate_limiter_is_thread_safe() -> None:
@@ -126,6 +151,45 @@ def test_api_key_enforced_when_configured(client, monkeypatch) -> None:
 def test_api_key_unset_leaves_the_api_open(client, monkeypatch) -> None:
     monkeypatch.setattr(guards, "API_KEY", "")
     assert client.get("/api/remediation").status_code == 200
+
+
+def test_cors_preflight_is_exempt_from_api_key_auth(client, monkeypatch) -> None:
+    """The browser's preflight carries no key; CORS must still answer it."""
+    monkeypatch.setattr(guards, "API_KEY", "s3cret")
+    response = client.options(
+        "/api/scan",
+        headers={
+            "Origin": "http://localhost:3001",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "x-api-key",
+        },
+    )
+    assert response.status_code == 200
+    assert (
+        response.headers["access-control-allow-origin"] == "http://localhost:3001"
+    )
+
+    # Guard rejections must carry CORS headers too, or the browser hides the
+    # real 401 behind a CORS error.
+    unauthorized = client.get(
+        "/api/remediation", headers={"Origin": "http://localhost:3001"}
+    )
+    assert unauthorized.status_code == 401
+    assert (
+        unauthorized.headers["access-control-allow-origin"]
+        == "http://localhost:3001"
+    )
+
+
+def test_failed_api_key_attempts_are_rate_limited(client, monkeypatch) -> None:
+    monkeypatch.setattr(guards, "API_KEY", "s3cret")
+    monkeypatch.setattr(guards.rate_limiter, "limit", 1)
+    guards.rate_limiter.reset()
+    try:
+        assert client.get("/api/remediation").status_code == 401
+        assert client.get("/api/remediation").status_code == 429
+    finally:
+        guards.rate_limiter.reset()
 
 
 def test_health_is_exempt_from_auth_and_rate_limits(client, monkeypatch) -> None:

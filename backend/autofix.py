@@ -15,6 +15,7 @@ them to the JSON payload, and `/api/fix` produces a separate
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 
@@ -34,10 +35,16 @@ class FixResult:
 
 
 def apply_edits(lines: list[str], edits: list[tuple[int, int, str]]) -> list[str]:
-    """Apply edits (1-based inclusive ranges) bottom-up to a copy of lines."""
+    """Apply edits (1-based inclusive ranges) bottom-up to a copy of lines.
+
+    ``end == start - 1`` denotes an insertion before ``start``; that is how a
+    fix adds an import without having to rewrite the line it sits next to.
+    """
     out = list(lines)
-    for start, end, replacement in sorted(edits, key=lambda e: e[0], reverse=True):
-        if start < 1 or end > len(out) or start > end:
+    for start, end, replacement in sorted(
+        edits, key=lambda e: (e[0], e[1]), reverse=True
+    ):
+        if start < 1 or end > len(out) or start > end + 1:
             continue  # out-of-range guard; fixers validate their own ranges
         out[start - 1 : end] = replacement.split("\n")
     return out
@@ -49,10 +56,15 @@ def _map_edits_to_patched(
     """Map each edit (sorted by start) to its (start, end) in patched coords."""
     out: list[tuple[int, int]] = []
     shift = 0
-    for s, e, r in sorted(edits, key=lambda x: x[0]):
+    for s, e, r in sorted(edits, key=lambda x: (x[0], x[1])):
+        replacement_lines = len(r.split("\n"))
         p_start = s + shift
-        p_end = p_start + r.count("\n") + (e - s)
-        shift += len(r.split("\n")) - (e - s + 1)
+        if e == s - 1:  # insertion: occupies only its own new lines
+            p_end = p_start + replacement_lines - 1
+            shift += replacement_lines
+        else:
+            p_end = p_start + r.count("\n") + (e - s)
+            shift += replacement_lines - (e - s + 1)
         out.append((p_start, p_end))
     return out
 
@@ -71,10 +83,12 @@ def _build_result(
     """
     if not edits:
         raise ValueError("edits must not be empty")
-    if any(s < 1 or e > len(lines) or s > e for s, e, _ in edits):
+    if any(
+        s < 1 or e > len(lines) or s > e + 1 for s, e, _ in edits
+    ):
         raise ValueError("edit range outside file bounds")
     patched = apply_edits(lines, edits)
-    ordered = sorted(edits, key=lambda x: x[0])
+    ordered = sorted(edits, key=lambda x: (x[0], x[1]))
     mapped = _map_edits_to_patched(edits)
     if focus is not None:
         region = next(((ps, pe) for (s, e, _), (ps, pe) in zip(ordered, mapped)
@@ -99,26 +113,76 @@ def _line_matches(lines: list[str], start: int, end: int, pattern: re.Pattern,
     return any(pattern.search(lines[i]) for i in range(lo - 1, hi))
 
 
-def _insert_import(lines: list[str], module: str) -> tuple[int, int, str] | None:
-    """Edit that adds `import <module>` after the last top-level import.
+def _ensure_import(
+    lines: list[str], module: str
+) -> tuple[bool, tuple[int, int, str] | None]:
+    """Make sure the fix's module import is available after applying edits.
 
-    Returns None when the import already exists or there is nowhere sane to
-    put it. The edit replaces an existing import line with itself plus the
-    new import so the fix stays a pure line-range replacement.
+    Returns ``(True, edit)`` when the import must be added, ``(True, None)``
+    when it is already imported, and ``(False, None)`` when the import is
+    missing but there is no safe place to add it. The last case matters: a fix
+    that references ``shlex`` or ``os`` without importing it is worse than no
+    suggestion at all.
+
+    The position comes from the AST, not a line regex: a multi-line
+    ``from x import (`` block ends on its closing parenthesis, and appending
+    after the opening line would split the statement and corrupt the file.
     """
-    import_re = re.compile(r"^(?:import|from)\s+\S")
-    last_import = None
-    for i, line in enumerate(lines[:60], start=1):
-        if import_re.match(line):
-            last_import = i
-        elif last_import is not None and line.strip() and not line[0].isspace():
-            break  # imports block ended
-    if last_import is None:
-        return None
-    if re.search(rf"^\s*import\s+{re.escape(module)}\b", "\n".join(lines), re.M):
-        return None
-    anchor = lines[last_import - 1]
-    return (last_import, last_import, f"{anchor}\nimport {module}")
+    source = "\n".join(lines)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        # Without a parse tree there is no safe place to add an import. A fix
+        # that calls a module the file may not import is worse than no fix.
+        return (False, None)
+
+    body = tree.body
+    docstring_end: int | None = None
+    start_index = 0
+    if (
+        body
+        and isinstance(body[0], ast.Expr)
+        and isinstance(body[0].value, ast.Constant)
+        and isinstance(body[0].value.value, str)
+    ):
+        docstring_end = body[0].end_lineno
+        start_index = 1
+
+    # Only imports in the leading block are considered: inserting next to a
+    # later, function-local import would not bind the name where the fix uses
+    # it, and inserting after arbitrary code is needlessly surprising. An
+    # import that appears below executable code is also not available yet.
+    last_import_end: int | None = None
+    index = start_index
+    while index < len(body) and isinstance(body[index], (ast.Import, ast.ImportFrom)):
+        node = body[index]
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == module and alias.asname in (None, module):
+                    return (True, None)
+                if alias.asname is None and alias.name.startswith(module + "."):
+                    return (True, None)
+        last_import_end = node.end_lineno
+        index += 1
+
+    if last_import_end is not None:
+        insert_at = last_import_end + 1
+    elif docstring_end is not None:
+        insert_at = docstring_end + 1
+    elif body:
+        # Before the first statement: this naturally lands after any shebang,
+        # encoding cookie or leading comment.
+        insert_at = body[0].lineno
+    else:
+        insert_at = len(lines) + 1
+
+    return (True, (insert_at, insert_at - 1, f"import {module}"))
+
+
+def _insert_import(lines: list[str], module: str) -> tuple[int, int, str] | None:
+    """Backwards-compatible shorthand for callers that only need the edit."""
+    usable, edit = _ensure_import(lines, module)
+    return edit if usable else None
 
 
 # Rule-id routing (rule ids arrive fully qualified, e.g.
@@ -269,7 +333,9 @@ def _fix_subprocess(start: int, end: int, lines: list[str]) -> FixResult | None:
     new_line = (m.group("pre") + f"shlex.split({arg})"
                 + rest.replace("shell=True", "shell=False", 1))
     edits = [(call_at, call_at, new_line)]
-    import_edit = _insert_import(lines, "shlex")
+    import_usable, import_edit = _ensure_import(lines, "shlex")
+    if not import_usable:
+        return None  # a fix that calls shlex without importing it is broken
     if import_edit:
         edits.append(import_edit)
     return _build_result(
@@ -343,7 +409,11 @@ def _fix_weak_hash(rule_id: str, start: int, end: int, lines: list[str]) -> FixR
         edits.append((lineno, lineno, f"{salt_line}\n{indent}{target}"))
     else:
         edits.append((lineno, lineno, f"{indent}{target}"))
-    import_edit = _insert_import(lines, "os") if salt_line else None
+    import_usable, import_edit = (
+        _ensure_import(lines, "os") if salt_line else (True, None)
+    )
+    if not import_usable:
+        return None
     if import_edit:
         edits.append(import_edit)
     return _build_result(lines, edits, explain, CONFIDENCE_MEDIUM,
